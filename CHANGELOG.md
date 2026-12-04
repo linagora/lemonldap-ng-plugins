@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **packaging**: LemonLDAP::NG 2.24 only brings fixes over 2.23: it ships
+  neither `lemonldap-ng-store` nor the Autoloader by default, which come with
+  2.25. The `linagora-lemonldap-ng-store` backport (deb and rpm) now covers
+  LLNG < 2.25.0, plugin packages depend on it below 2.25.0, and
+  `open-bastion-plugins-autoconfig` adds the Autoloader to `customPlugins`
+  below 2.25.0. Documentation updated accordingly.
+
 ## v0.7.3 - 2026-11-23
 
 Touched plugins bumped to **0.7.3** in lockstep: `oidc-id-jag`, `oidc-jar`,

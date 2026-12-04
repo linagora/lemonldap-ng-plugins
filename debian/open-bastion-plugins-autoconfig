@@ -159,7 +159,7 @@ sub detect_autoloader {
     return ($has_autoloader, $llng_version);
 }
 
-# Compare version strings like "2.24.0" lexically-by-parts.
+# Compare version strings like "2.25.0" lexically-by-parts.
 sub version_lt {
     my ($a, $b) = @_;
     my @a = split /\./, ($a =~ /^(\d+(?:\.\d+)*)/)[0] // '0';
@@ -196,13 +196,13 @@ sub plan_custom_plugins {
     }
 
     if ($has_autoloader) {
-        if (version_lt($llng_version, '2.24.0')) {
+        if (version_lt($llng_version, '2.25.0')) {
             # Module available but not in default @pList
-            log_info("customPlugins: LLNG < 2.24.0 with Autoloader module → add Autoloader");
+            log_info("customPlugins: LLNG < 2.25.0 with Autoloader module → add Autoloader");
             return ['::Plugins::Autoloader'];
         }
         # Autoloader is in default @pList
-        log_info("customPlugins: LLNG >= 2.24.0 → Autoloader is default, nothing to add");
+        log_info("customPlugins: LLNG >= 2.25.0 → Autoloader is default, nothing to add");
         return [];
     }
 

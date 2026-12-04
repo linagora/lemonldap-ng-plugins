@@ -11,7 +11,7 @@
 #   - /usr/share/perl5/vendor_perl/Lemonldap/NG/Portal/Plugins/Autoloader.pm
 #   - /usr/bin/lemonldap-ng-store
 #   - /etc/lemonldap-ng/autoload.d (empty, for plugins to drop rules into)
-#   - %post  : register the Autoloader in customPlugins (LLNG < 2.24.0)
+#   - %post  : register the Autoloader in customPlugins (LLNG < 2.25.0)
 #   - file trigger on manager-overrides.d : rebuild the store (== dpkg trigger)
 #
 # Requirements: rpmbuild (rpm-build). createrepo_c + gpg are only needed by
@@ -63,10 +63,10 @@ License:        GPL-2.0-or-later
 URL:            https://github.com/linagora/lemonldap-ng-plugins
 BuildArch:      noarch
 
-# Backport scope: LLNG core ships lemonldap-ng-store itself from 2.24.0, so
+# Backport scope: LLNG core ships lemonldap-ng-store itself from 2.25.0, so
 # this package targets the 2.23.x window only (mirrors the Debian bounds).
 Requires:       lemonldap-ng-common >= 2.23.2
-Conflicts:      lemonldap-ng-common >= 2.24.0
+Conflicts:      lemonldap-ng-common >= 2.25.0
 Requires:       perl(JSON)
 Requires:       perl(Config::IniFiles)
 Requires:       perl(LWP::UserAgent)
@@ -74,7 +74,7 @@ Requires:       perl(LWP::UserAgent)
 Requires:       gnupg2
 
 %description
-Provides lemonldap-ng-store for LemonLDAP::NG versions prior to 2.24.0,
+Provides lemonldap-ng-store for LemonLDAP::NG versions prior to 2.25.0,
 together with the Autoloader plugin backport so store-installed plugins
 load without manual @pList edits. Backport of the Debian
 linagora-lemonldap-ng-store package for RHEL/Rocky/AlmaLinux 9 & 10.
@@ -98,9 +98,9 @@ for pm in %{repo_root}/store/lib/Lemonldap/NG/Common/Store/*.pm; do
     "%{buildroot}%{perl_vendorlib}/Lemonldap/NG/Common/Store/$(basename "$pm")"
 done
 
-# Autoloader plugin backport. On LLNG < 2.24.0 it is not part of @pList; %%post
-# registers it in customPlugins. On LLNG >= 2.24.0 the upstream one wins (and
-# this package conflicts with common >= 2.24.0 anyway).
+# Autoloader plugin backport. On LLNG < 2.25.0 it is not part of @pList; %%post
+# registers it in customPlugins. On LLNG >= 2.25.0 the upstream one wins (and
+# this package conflicts with common >= 2.25.0 anyway).
 install -D -m 0644 %{repo_root}/store/lib/Lemonldap/NG/Portal/Plugins/Autoloader.pm \
   %{buildroot}%{perl_vendorlib}/Lemonldap/NG/Portal/Plugins/Autoloader.pm
 
@@ -129,7 +129,7 @@ install -d -m 0755 %{buildroot}%{_sysconfdir}/lemonldap-ng/autoload.d
 %dir %{_sysconfdir}/lemonldap-ng/autoload.d
 
 %post
-# On LLNG < 2.24.0 the Autoloader plugin is not part of the default @pList —
+# On LLNG < 2.25.0 the Autoloader plugin is not part of the default @pList —
 # register it once in customPlugins so store plugins that ship an autoload
 # rule actually load without manual intervention.
 if [ "$1" -ge 1 ]; then

@@ -23,7 +23,7 @@ See also:
 
 ## Lemonldap::NG plugins
 
-These plugins target LemonLDAP::NG ≥ 2.23.2 and are packaged for [`lemonldap-ng-store`](https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng/-/issues/3580) _(bundled with LLNG ≥ 2.24.0; for LLNG 2.23.x install the [`linagora-lemonldap-ng-store`](#installation-with-debian-packages) backport built from the [`store/`](store) directory of this repository)_ and published as a [store](https://linagora.github.io/lemonldap-ng-plugins/). They are also available as [Debian packages](#installation-with-debian-packages).
+These plugins target LemonLDAP::NG ≥ 2.23.2 and are packaged for [`lemonldap-ng-store`](https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng/-/issues/3580) _(bundled with LLNG ≥ 2.25.0; for LLNG 2.23.x install the [`linagora-lemonldap-ng-store`](#installation-with-debian-packages) backport built from the [`store/`](store) directory of this repository)_ and published as a [store](https://linagora.github.io/lemonldap-ng-plugins/). They are also available as [Debian packages](#installation-with-debian-packages).
 
 ### Installation with `lemonldap-ng-store`
 
@@ -60,10 +60,10 @@ What happens at install time depends on whether the
 [`Autoloader`](https://lemonldap-ng.org/documentation/latest/plugincustom.html#autoload-directory)
 plugin is loaded by your portal:
 
-- **With Autoloader loaded** (default in LLNG >= 2.24.0, or when
+- **With Autoloader loaded** (default in LLNG >= 2.25.0, or when
   `::Plugins::Autoloader` is present in `customPlugins` — the
   `linagora-lemonldap-ng-store` backport deb adds it automatically for
-  LLNG < 2.24.0): nothing else to do. `lemonldap-ng-store install <plugin>`
+  LLNG < 2.25.0): nothing else to do. `lemonldap-ng-store install <plugin>`
   drops the rule into `/etc/lemonldap-ng/autoload.d/`, and the portal
   loads the plugin on next reload as soon as the condition (typically an
   RP/OP option or a global config key) becomes truthy. `--activate` is a
@@ -124,7 +124,7 @@ sudo apt install linagora-lemonldap-ng-plugin-json-file
 
 The Manager rebuild is triggered only once via dpkg triggers, even when installing multiple plugins simultaneously.
 
-> **LLNG < 2.24.0:** the `linagora-lemonldap-ng-store` package is available in this repository and provides `lemonldap-ng-store` for older LemonLDAP::NG versions. It is pulled automatically when needed.
+> **LLNG < 2.25.0:** the `linagora-lemonldap-ng-store` package is available in this repository and provides `lemonldap-ng-store` for older LemonLDAP::NG versions. It is pulled automatically when needed.
 
 > **LLNG 2.23.0 to 2.23.3:** these releases write the `test` / `keyTest` regexps of manager overrides to `Manager/Attributes.pm` as plain strings instead of `qr//`, which makes every configuration save fail with `Malformed test`. Install `linagora-llng-build-manager-files`, which ships the fixed upstream script. It also generates the metadata of the [new-manager](plugins/new-manager) backport (on every 2.23.x) and retires itself with LemonLDAP::NG 3.0:
 >

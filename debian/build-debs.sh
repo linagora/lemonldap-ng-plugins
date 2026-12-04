@@ -94,12 +94,12 @@ Package: linagora-lemonldap-ng-store
 Version: ${COMMON_VERSION}
 Architecture: all
 Maintainer: Linagora <https://linagora.com>
-Depends: liblemonldap-ng-common-perl (>= 2.23.2~), liblemonldap-ng-common-perl (<< 2.24.0~), libjson-perl, libconfig-inifiles-perl, libwww-perl, gpg, gpgv
-Conflicts: liblemonldap-ng-common-perl (>= 2.24.0~)
+Depends: liblemonldap-ng-common-perl (>= 2.23.2~), liblemonldap-ng-common-perl (<< 2.25.0~), libjson-perl, libconfig-inifiles-perl, libwww-perl, gpg, gpgv
+Conflicts: liblemonldap-ng-common-perl (>= 2.25.0~)
 Section: web
 Priority: optional
 Description: Plugin store manager for LemonLDAP::NG (backport)
- Provides lemonldap-ng-store for LemonLDAP::NG versions prior to 2.24.0.
+ Provides lemonldap-ng-store for LemonLDAP::NG versions prior to 2.25.0.
 EOF
 
 # triggers file
@@ -114,7 +114,7 @@ cat > "${STORE_BUILD}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 register_autoloader() {
-    # On LLNG < 2.24.0 the Autoloader plugin is not part of the default
+    # On LLNG < 2.25.0 the Autoloader plugin is not part of the default
     # @pList — register it once in customPlugins so store plugins that
     # ship an autoload rule actually load without manual intervention.
     cli=$(command -v lemonldap-ng-cli 2>/dev/null || true)
@@ -167,8 +167,8 @@ for pm_file in "${REPO_ROOT}/store/lib/Lemonldap/NG/Common/Store.pm" \
   install_file "$pm_file" "${STORE_BUILD}/usr/share/perl5/${rel}"
 done
 
-# Install Autoloader plugin backport (needed on LLNG < 2.24.0 to auto-load
-# store plugins from /etc/lemonldap-ng/autoload.d/; on LLNG >= 2.24.0 the
+# Install Autoloader plugin backport (needed on LLNG < 2.25.0 to auto-load
+# store plugins from /etc/lemonldap-ng/autoload.d/; on LLNG >= 2.25.0 the
 # upstream Autoloader takes precedence)
 install_file "${REPO_ROOT}/store/lib/Lemonldap/NG/Portal/Plugins/Autoloader.pm" \
   "${STORE_BUILD}/usr/share/perl5/Lemonldap/NG/Portal/Plugins/Autoloader.pm"
@@ -338,7 +338,7 @@ for plugin_json in "${plugin_root}/"*/plugin.json; do
     || [ -d "${plugin_dir}/manager-static" ] \
     || [ -d "${plugin_dir}/manager-templates" ] \
     || [ "$(jq -r '(.autoload // .customPlugins) != null' "$plugin_json")" = true ]; then
-    pre_depends="liblemonldap-ng-common-perl (>= 2.24.0) | linagora-lemonldap-ng-store"
+    pre_depends="liblemonldap-ng-common-perl (>= 2.25.0) | linagora-lemonldap-ng-store"
   fi
   depends="$(build_perl_depends "$perl_requires" "")"
   # Remove leading ", " from depends if base was empty
@@ -438,7 +438,7 @@ for plugin_json in "${plugin_root}/"*/plugin.json; do
   # Generate autoload rule(s) from plugin.json.autoload.
   # Each entry maps to /etc/lemonldap-ng/autoload.d/NN-slug[-i].json so the
   # Autoloader plugin (shipped by linagora-lemonldap-ng-store and/or part
-  # of the default @pList on LLNG >= 2.24.0) picks them up at portal init.
+  # of the default @pList on LLNG >= 2.25.0) picks them up at portal init.
   autoload_json=$(jq -c '.autoload // null' "$plugin_json")
   if [ "$autoload_json" != "null" ]; then
     autoload_dest="${PKG_BUILD}/etc/lemonldap-ng/autoload.d"
