@@ -7,7 +7,10 @@
 # Inherits from Demo userDB backend, replacing its accounts and groups
 # data with content from the JSON file.
 #
-# Also stores passwords for use by Auth::JsonFile.
+# Also stores passwords for use by Auth::JsonFile. They are kept in package
+# variables (like Demo's accounts) so that Auth::JsonFile can reach them
+# without knowing which object the portal uses as userDB: it may be a
+# wrapper such as UserDB::Choice or Auth::Combination.
 # JSON file path is read from jsonFileUserPath config parameter
 # or LLNG_JSONUSERS environment variable.
 package Lemonldap::NG::Portal::UserDB::JsonFile;
@@ -20,6 +23,10 @@ use Lemonldap::NG::Portal::Main::Constants qw(PE_OK);
 extends 'Lemonldap::NG::Portal::UserDB::Demo';
 
 our $VERSION = '0.1.18';
+
+# Shared with Auth::JsonFile
+our %passwords;
+our $loaded;
 
 has passwords => ( is => 'rw', default => sub { {} } );
 
@@ -39,6 +46,9 @@ sub _isReservedAttr {
 
 sub init {
     my ($self) = @_;
+
+    # Until this init succeeds, Auth::JsonFile must refuse every login
+    $loaded = 0;
 
     my $file = $self->conf->{jsonFileUserPath} || $ENV{LLNG_JSONUSERS};
     unless ($file) {
@@ -131,6 +141,10 @@ sub init {
         }
     }
     $self->passwords( \%passwords );
+    %Lemonldap::NG::Portal::UserDB::JsonFile::passwords = %passwords;
+
+    # Auth::JsonFile may use the passwords from now on
+    $loaded = 1;
 
     if ( $json->{groups} ) {
         %Lemonldap::NG::Portal::UserDB::Demo::demoGroups = %{ $json->{groups} };

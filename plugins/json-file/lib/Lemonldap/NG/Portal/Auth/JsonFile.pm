@@ -6,8 +6,10 @@
 # Authenticate users against a JSON file.
 # Inherits from Demo authentication backend.
 #
-# Requires UserDB::JsonFile (or userDB = Same) to be configured.
-# Passwords are retrieved from the UserDB module at authenticate time.
+# Requires UserDB::JsonFile to be loaded (userDB = JsonFile or Same, or a
+# JsonFile entry of Choice / Combination). Passwords are shared by
+# UserDB::JsonFile through package variables and checked at authenticate
+# time: the portal userDB object may be a wrapper, so it is not used.
 package Lemonldap::NG::Portal::Auth::JsonFile;
 
 use strict;
@@ -21,11 +23,13 @@ our $VERSION = '0.1.0';
 sub init {
     my ($self) = @_;
 
-    my $userDB = $self->conf->{userDB};
-    unless ( $userDB eq 'JsonFile' || $userDB eq 'Same' ) {
-        $self->logger->error(
-            "Auth::JsonFile requires userDB to be set to 'JsonFile' or 'Same'"
-        );
+    # Refuse a userDB that can never be JsonFile. Whether UserDB::JsonFile
+    # is really loaded cannot be checked here (behind Choice, auth modules
+    # are loaded before userDB ones): authenticate() checks it.
+    my $userDB = $self->conf->{userDB} // '';
+    unless ( $userDB =~ /^(?:JsonFile|Same|Choice|Combination)$/ ) {
+        $self->logger->error( "Auth::JsonFile requires userDB to be set to "
+              . "'JsonFile', 'Same', 'Choice' or 'Combination'" );
         return 0;
     }
 
@@ -38,14 +42,13 @@ sub init {
 sub authenticate {
     my ( $self, $req ) = @_;
 
-    my $userDB = $self->p->_userDB;
-    unless ( $userDB && $userDB->isa('Lemonldap::NG::Portal::UserDB::JsonFile') )
-    {
+    unless ($Lemonldap::NG::Portal::UserDB::JsonFile::loaded) {
         $self->logger->error("Auth::JsonFile: UserDB::JsonFile is not loaded");
         return PE_BADCREDENTIALS;
     }
 
-    my $password = $userDB->passwords->{ $req->{user} };
+    my $password =
+      $Lemonldap::NG::Portal::UserDB::JsonFile::passwords{ $req->{user} };
     unless ( defined $password && $password eq $req->data->{password} ) {
         $self->userLogger->warn("Bad password for $req->{user}");
         $self->setSecurity($req);
