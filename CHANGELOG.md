@@ -6,6 +6,9 @@
   (with `userDB` set to `Same` or `Choice`) and of `Combination` (#263). It
   used to refuse every login ("UserDB::JsonFile is not loaded"), or was
   disabled at startup when `userDB` was `Choice`.
+- **open-bastion**: import plugins-v0.7.0, with the fixes merged since:
+  the device tests pass with LemonLDAP::NG 2.24 (open-bastion#489), and
+  ssh-ca sends its JSON answers as UTF-8 on 2.23 (open-bastion#491).
 - **oidc-par**: with `client_secret_jwt` or `private_key_jwt`, the PAR client
   now sets the OP issuer as the audience of its client assertion, instead of
   the PAR endpoint URL. RFC 9126 requires every server to accept the issuer;
