@@ -15,7 +15,7 @@ for LemonLDAP::NG, both as OIDC Provider and OIDC Client.
 
 ## Installation
 
-With `lemonldap-ng-store` _(LLNG >= 2.24.0)_ or [linagora-lemonldap-ng-store](../../README.md#installation-with-debian-packages):
+With `lemonldap-ng-store` _(LLNG >= 2.25.0)_ or [linagora-lemonldap-ng-store](../../README.md#installation-with-debian-packages):
 
 ```
 sudo lemonldap-ng-store install oidc-jarm
