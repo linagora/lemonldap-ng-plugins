@@ -17,6 +17,15 @@ BEGIN {
     require 't/oidc-lib.pm';
 }
 
+# LLNG >= 2.24 binds the RP state to the browser with the lemonldappdata
+# cookie set when the RP redirects to the OP: send it back on the callback.
+# LLNG 2.23 sets no such cookie.
+sub rpPdata {
+    my ($res) = @_;
+    my $pdata = getCookies($res)->{lemonldappdata};
+    return $pdata ? ( cookie => "lemonldappdata=$pdata" ) : ();
+}
+
 # cn of the `french` demo account, injected in the fixture by t/test-lib.pm.
 # LLNG <= 2.23 stores it as a byte string, master as a text string since
 # "Adjust existing code to handle text strings" (#2748) — read it back from
@@ -93,6 +102,7 @@ subtest "End-to-end PAR flow: complete authentication via PAR" => sub {
 
     # Step 1: Access RP without session - should redirect to OP via PAR
     ok( $res = $rp->_get( '/', accept => 'text/html' ), 'Unauth RP request' );
+    my @rpPdata = rpPdata($res);
 
     # Step 2: Verify redirect uses PAR (request_uri instead of full params)
     my ( $url, $query ) =
@@ -139,8 +149,11 @@ subtest "End-to-end PAR flow: complete authentication via PAR" => sub {
     ok( $query =~ /code=/, "Authorization code present in redirect" );
 
     # Step 6: RP exchanges code for tokens and creates session
-    ok( $res = $rp->_get( '/', query => $query, accept => 'text/html' ),
-        'Complete OIDC callback at RP' );
+    ok(
+        $res =
+          $rp->_get( '/', query => $query, accept => 'text/html', @rpPdata ),
+        'Complete OIDC callback at RP'
+    );
     my $rp_id = expectCookie($res);
     ok( $rp_id, "RP session created" );
 
@@ -167,6 +180,7 @@ subtest "End-to-end PAR flow with required mode" => sub {
 
     # Step 1: Access RP - should redirect to OP via PAR
     ok( $res = $rp->_get( '/', accept => 'text/html' ), 'Unauth RP request' );
+    my @rpPdata = rpPdata($res);
 
     # Step 2: Verify PAR is used
     my ( $url, $query ) =
@@ -195,8 +209,11 @@ subtest "End-to-end PAR flow with required mode" => sub {
 
     # Step 4: Complete flow at RP
     ($query) = expectRedirection( $res, qr#^http://auth.rp.com/?\?(.*)$# );
-    ok( $res = $rp->_get( '/', query => $query, accept => 'text/html' ),
-        'Complete OIDC callback at RP' );
+    ok(
+        $res =
+          $rp->_get( '/', query => $query, accept => 'text/html', @rpPdata ),
+        'Complete OIDC callback at RP'
+    );
     my $rp_id = expectCookie($res);
     ok( $rp_id, "RP session created with PAR required" );
 
@@ -212,6 +229,7 @@ subtest "End-to-end flow without PAR (normal OIDC)" => sub {
 
     # Step 1: Access RP - should redirect to OP with all params in URL
     ok( $res = $rp->_get( '/', accept => 'text/html' ), 'Unauth RP request' );
+    my @rpPdata = rpPdata($res);
 
     my ( $url, $query ) =
       expectRedirection( $res, qr#http://auth.op.com(/oauth2/authorize)\?(.*)$# );
@@ -246,8 +264,11 @@ subtest "End-to-end flow without PAR (normal OIDC)" => sub {
 
     # Step 3: Complete flow at RP
     ($query) = expectRedirection( $res, qr#^http://auth.rp.com/?\?(.*)$# );
-    ok( $res = $rp->_get( '/', query => $query, accept => 'text/html' ),
-        'Complete OIDC callback at RP' );
+    ok(
+        $res =
+          $rp->_get( '/', query => $query, accept => 'text/html', @rpPdata ),
+        'Complete OIDC callback at RP'
+    );
     my $rp_id = expectCookie($res);
     ok( $rp_id, "RP session created without PAR" );
 

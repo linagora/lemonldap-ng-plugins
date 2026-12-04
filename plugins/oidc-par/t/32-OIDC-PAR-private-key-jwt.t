@@ -15,6 +15,15 @@ BEGIN {
     require 't/oidc-lib.pm';
 }
 
+# LLNG >= 2.24 binds the RP state to the browser with the lemonldappdata
+# cookie set when the RP redirects to the OP: send it back on the callback.
+# LLNG 2.23 sets no such cookie.
+sub rpPdata {
+    my ($res) = @_;
+    my $pdata = getCookies($res)->{lemonldappdata};
+    return $pdata ? ( cookie => "lemonldappdata=$pdata" ) : ();
+}
+
 my $debug = 'error';
 my ( $op, $rp, $res );
 
@@ -132,6 +141,7 @@ count(2);
 
 # Query RP for auth - RP will use PAR with private_key_jwt
 ok( $res = $rp->_get( '/', accept => 'text/html' ), 'Unauth RP request' );
+my @rpPdata = rpPdata($res);
 count(1);
 
 # RP should redirect to OP using PAR (request_uri instead of full params)
@@ -174,7 +184,7 @@ my $idpId = expectCookie($res);
 ($query) = expectRedirection( $res, qr#^http://auth.rp.com/?\?(.*)$# );
 
 # Push OP response to RP - RP will use private_key_jwt for token exchange
-ok( $res = $rp->_get( '/', query => $query, accept => 'text/html' ),
+ok( $res = $rp->_get( '/', query => $query, accept => 'text/html', @rpPdata ),
     'Call openidconnectcallback on RP' );
 count(1);
 my $spId = expectCookie($res);

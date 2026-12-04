@@ -94,9 +94,10 @@ my $tok = expectJSON( codeGrant( $op, 'rp_consent', $code, 'http://rp.com/' ) );
 is( $tok->{authorization_details}->[0]->{instructedAmount}->{amount},
     '10.00', 'the consented details are in the token' );
 
-# The core accepts a bare confirm=1 without the encrypted stamp, so an RP
-# could append it to the authorize URL to skip the consent page. The plugin
-# binds the consent to a token of its own, so the details are refused.
+# An RP could append a bare confirm=1 to the authorize URL to skip the consent
+# page. LLNG < 2.24 accepts it as consent: the plugin binds the consent to a
+# token of its own, so the details are refused. LLNG >= 2.24 binds the consent
+# to the session and displays the consent page again. Either way, no code.
 $res = authorize(
     $op, $id,
     {
@@ -109,7 +110,14 @@ $res = authorize(
         confirm               => 1,
     }
 );
-expectPortalError( $res, 24, 'a bare confirm=1 does not grant details' );
+unlike( getRedirection($res) // '',
+    qr/[?&]code=/, 'a bare confirm=1 does not grant details' );
+if ( ( $res->[2]->[0] // '' ) =~ /name="lmhidden_rar_consent"/ ) {
+    pass('the consent page is displayed again');
+}
+else {
+    expectPortalError( $res, 24, 'the details are refused' );
+}
 
 # A consent token from another user's page cannot be replayed: it is bound to
 # the session that rendered it.

@@ -111,12 +111,20 @@ sub usePAR {
         if ( !$alg ) {
             $alg = $auth_method eq 'client_secret_jwt' ? 'HS256' : 'RS256';
         }
+        # RFC 9126 section 2: the authorization server must accept its issuer
+        # identifier as audience. Some servers accept no other endpoint than
+        # their own token one (LLNG >= 2.24 refuses its PAR endpoint).
+        my $op_conf = $self->oidc->opMetadata->{$op}->{conf};
+        my $aud =
+             $op_conf->{issuer}
+          || $op_conf->{token_endpoint}
+          || $par_endpoint;
         my $time = time;
         my $jws  = $self->oidc->createJWTForOP(
             {
                 iss => $client_id,
                 sub => $client_id,
-                aud => $par_endpoint,
+                aud => $aud,
                 jti => $self->oidc->generateNonce,
                 exp => $time + 30,
                 iat => $time,

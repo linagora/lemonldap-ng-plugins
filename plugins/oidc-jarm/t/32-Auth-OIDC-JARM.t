@@ -14,6 +14,15 @@ BEGIN {
     require 't/oidc-lib.pm';
 }
 
+# LLNG >= 2.24 binds the RP state to the browser with the lemonldappdata
+# cookie set when the RP redirects to the OP: send it back on the callback.
+# LLNG 2.23 sets no such cookie.
+sub rpPdata {
+    my ($res) = @_;
+    my $pdata = getCookies($res)->{lemonldappdata};
+    return $pdata ? ( cookie => "lemonldappdata=$pdata" ) : ();
+}
+
 my ( $op, $rp, $res );
 
 LWP::Protocol::PSGI->register(
@@ -104,6 +113,7 @@ subtest "Full JARM authentication flow" => sub {
 
     # Query RP for auth
     ok( $res = $rp->_get( '/', accept => 'text/html' ), 'Unauth RP request' );
+    my @rpPdata = rpPdata($res);
 
     my ( $url, $query ) = expectRedirection( $res,
         qr#http://auth.op.com(/oauth2/authorize)\?(.*)$# );
@@ -167,6 +177,7 @@ subtest "Full JARM authentication flow" => sub {
             '/',
             query  => "openidconnectcallback=1&$query",
             accept => 'text/html',
+            @rpPdata,
         ),
         "Push callback to RP"
     );
@@ -178,6 +189,7 @@ subtest "Full JARM authentication flow" => sub {
 
 subtest 'a forged response leaves the state usable' => sub {
     my $res = $rp->_get( '/', accept => 'text/html' );
+    my @rpPdata = rpPdata($res);
     my ( $url, $query ) = expectRedirection( $res,
         qr#http://auth.op.com(/oauth2/authorize)\?(.*)$# );
     my $state = URI->new("http://x/?$query")->query_param('state');
@@ -198,6 +210,7 @@ subtest 'a forged response leaves the state usable' => sub {
         '/',
         query  => "openidconnectcallback=1&response=$forged",
         accept => 'text/html',
+        @rpPdata,
     );
     ok( !getCookies($res)->{lemonldap}, 'no session from a forged response' );
 
@@ -216,6 +229,7 @@ subtest 'a forged response leaves the state usable' => sub {
         '/',
         query  => "openidconnectcallback=1&response=$real",
         accept => 'text/html',
+        @rpPdata,
     );
     ok( getCookies($res)->{lemonldap},
         'the genuine response still opens a session' );
