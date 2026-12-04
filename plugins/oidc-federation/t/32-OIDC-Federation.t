@@ -15,6 +15,18 @@ BEGIN {
     require 't/oidc-lib.pm';
 }
 
+# Since LLNG 2.24, dynamic registration resolves the hosts of the URIs that
+# the portal may request (jwks_uri, ...) and refuses those that are not
+# public. Use a fake resolver, as the core tests do, so that the tests need
+# no DNS. Older versions have no resolver: the fake one is then unused.
+require Lemonldap::NG::Portal::Plugins::OIDC::DynamicRegistration;
+{
+    no warnings 'redefine';
+    my %hosts = ( 'rp-reg.example.com' => ['93.184.215.14'] );
+    *Lemonldap::NG::Portal::Plugins::OIDC::DynamicRegistration::_resolveHost =
+      sub { @{ $hosts{ $_[0] } || [] } };
+}
+
 # --------------------------------------------------------------------------
 # Generate keys for the federated RP and Trust Anchor
 # --------------------------------------------------------------------------

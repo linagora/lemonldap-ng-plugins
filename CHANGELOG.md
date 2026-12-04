@@ -6,7 +6,22 @@
   (with `userDB` set to `Same` or `Choice`) and of `Combination` (#263). It
   used to refuse every login ("UserDB::JsonFile is not loaded"), or was
   disabled at startup when `userDB` was `Choice`.
-- **open-bastion**: import plugins-v0.7.0
+- **open-bastion**: import plugins-v0.7.0, with the fixes merged since:
+  the device tests pass with LemonLDAP::NG 2.24 (open-bastion#489), and
+  ssh-ca sends its JSON answers as UTF-8 on 2.23 (open-bastion#491).
+- **oidc-par**: with `client_secret_jwt` or `private_key_jwt`, the PAR client
+  now sets the OP issuer as the audience of its client assertion, instead of
+  the PAR endpoint URL. RFC 9126 requires every server to accept the issuer;
+  LemonLDAP::NG 2.24 refuses the PAR endpoint URL. Known limitation: on
+  LemonLDAP::NG 2.24, the PAR endpoint of this plugin refuses an assertion
+  whose audience is the PAR endpoint URL, although RFC 9126 allows it: such
+  clients, including RPs running an earlier version of this plugin, must use
+  the issuer. This needs a change in LemonLDAP::NG core.
+- **tests**: the tests of `oidc-federation`, `oidc-jarm`, `oidc-par` and
+  `oidc-rar` pass with LemonLDAP::NG 2.24 as well as 2.23: they send back the
+  `lemonldappdata` cookie on the RP callback, use a fake resolver for the URIs
+  checked by dynamic registration, and accept the consent page that 2.24
+  displays again when `confirm=1` comes without its stamp.
 
 ## v0.7.3 - 2026-11-23
 
