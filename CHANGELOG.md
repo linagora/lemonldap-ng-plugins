@@ -6,6 +6,7 @@
   (with `userDB` set to `Same` or `Choice`) and of `Combination` (#263). It
   used to refuse every login ("UserDB::JsonFile is not loaded"), or was
   disabled at startup when `userDB` was `Choice`.
+- **open-bastion**: import plugins-v0.7.0
 
 ## v0.7.3 - 2026-11-23
 
