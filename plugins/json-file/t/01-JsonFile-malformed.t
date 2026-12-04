@@ -51,5 +51,16 @@ for my $content (
     ok( !$ret,  "$content: init refuses the file" );
 }
 
+# Auth::JsonFile refuses a userDB that cannot be JsonFile
+for my $userDB (qw(Demo LDAP)) {
+    my $conf = { userDB => $userDB };    # conf is a weak reference
+    my $auth = Lemonldap::NG::Portal::Auth::JsonFile->new( {
+            p    => $client->p,
+            conf => $conf,
+        }
+    );
+    ok( !$auth->init, "Auth::JsonFile refuses userDB = $userDB" );
+}
+
 clean_sessions();
 done_testing();

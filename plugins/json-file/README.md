@@ -74,6 +74,13 @@ authentication = JsonFile
 userDB         = JsonFile
 ```
 
+`JsonFile` can also be an entry of `Choice` or `Combination`. The
+authentication module needs the `JsonFile` user database to be loaded, so use
+`JsonFile` for both, for example
+`authChoiceModules = { JSON => "JsonFile;JsonFile;Null;;;{}" }`.
+Users and passwords are shared by the whole portal process, as with `Demo`:
+use only one JSON users file per portal.
+
 ### 3. Exported variables
 
 Configure `exportedVars` and/or `demoExportedVars` in the Manager to map
