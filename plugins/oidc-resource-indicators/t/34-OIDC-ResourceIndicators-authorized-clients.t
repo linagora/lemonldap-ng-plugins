@@ -19,6 +19,7 @@ my $API     = 'https://api.example.com';
 my $M2M     = 'https://m2m.example.com';
 my $CLOSED  = 'https://closed.example.com';
 my $SELF_RS = 'https://self.example.com';
+my $ATTR    = 'https://attr.example.com';
 my %FLOW    = map { $_ => "https://$_.example.com" }
   qw(authorizationcode implicit hybrid);
 
@@ -62,7 +63,7 @@ my $op = LLNG::Manager::Test->new( {
             oidcServiceAllowHybridFlow   => 1,
             oidcRPMetaDataExportedVars   => {
                 map { $_ => { name => 'cn' } }
-                  qw(listed unlisted api m2m closed selfrs),
+                  qw(listed unlisted api m2m closed selfrs attrrs selfgate ccgate),
                 keys %FLOW
             },
             oidcRPMetaDataOptions => {
@@ -95,6 +96,45 @@ my $op = LLNG::Manager::Test->new( {
 
                 # A resource server that is also the requesting client
                 selfrs => rs( 'selfrs', $SELF_RS ),
+
+                # An RS whose rule reads a positive user attribute, to exercise
+                # online refresh with the real user session (GHSA-7gwf)
+                attrrs => rs(
+                    'attrrs', $ATTR,
+                    oidcRPMetaDataOptionsRIAuthorizedRP => 'listed',
+                    oidcRPMetaDataOptionsRule           => '$uid eq "french"',
+                ),
+
+                # An RI RS used as its own client, with its RIIdentifier
+                # defaulting to its clientId: its audience rides every token it
+                # issues, even without a resource param. The RS scope is gated
+                # by a per-scope rule, so the RP stays usable by everyone
+                # (GHSA-f9fr).
+                selfgate => client(
+                    'selfgate',
+                    oidcRPMetaDataOptionsEnableRI => 1,
+                    oidcRPMetaDataOptionsRIScopes =>
+                      '{"self:read":"Self read"}',
+                    oidcRPMetaDataOptionsRIScopeRules =>
+                      '{"self:read":"$uid eq \"french\""}',
+                ),
+
+                # An RI client used for client_credentials whose RS scope
+                # rule reads a client attribute ($_clientId). The scope is
+                # resolved by getScope() (the oidcResolveScope hook) before
+                # the client session exists, so the rule can only be
+                # evaluated later, against the built client session. The
+                # cc:deny scope, gated by a rule that never matches, proves
+                # the rule really runs and is not simply skipped.
+                ccgate => client(
+                    'ccgate',
+                    oidcRPMetaDataOptionsEnableRI => 1,
+                    oidcRPMetaDataOptionsRIScopes =>
+                      '{"cc:read":"Machine read","cc:deny":"Never"}',
+                    oidcRPMetaDataOptionsRIScopeRules =>
+                        '{"cc:read":"$_clientId eq \"ccgate\"",'
+                      . '"cc:deny":"$_clientId eq \"nobody\""}',
+                ),
 
                 # One per flow, through $_oidc_grant_type
                 map {
@@ -341,6 +381,29 @@ subtest 'client_credentials: unlisted client does not get the audience' =>
     ok( !has_aud( $t->{access_token}, $API ), 'RS not in aud' );
   };
 
+# GHSA-f9fr (client_credentials path): the RS scope rule reads a client
+# attribute ($_clientId). client_credentials resolves the scope through
+# getScope() before the client session exists and before this plugin's
+# handleClientCredentials runs. Gating the RS scope at the getScope() pass
+# judged the rule against the empty request session, wrongly denied it and
+# left no granted scope, so the whole grant failed with invalid_scope.
+# The rule must instead be evaluated against the built client session.
+subtest 'client_credentials: RS scope gated against the client session' => sub {
+    my $t = expectJSON(
+        token_request(
+            'ccgate',
+            {
+                grant_type => 'client_credentials',
+                scope      => 'cc:read cc:deny'
+            },
+        )
+    );
+    ok( $t->{access_token}, 'token issued (not invalid_scope)' );
+    my %s = scopes( 'ccgate', $t->{access_token} );
+    ok( $s{'cc:read'},  'RS scope granted by the client-attribute rule' );
+    ok( !$s{'cc:deny'}, 'RS scope denied by its rule is still stripped' );
+};
+
 subtest 'refresh keeps an authorized audience' => sub {
     my $t = grant( 'french', 'listed', 'openid offline_access', $API );
     ok( $t->{refresh_token}, 'refresh token issued' );
@@ -361,6 +424,35 @@ subtest 'refresh drops an audience the RS no longer authorizes' => sub {
     my $r = refresh( 'listed', $t->{refresh_token} );
     ok( $r->{access_token}, 'refresh still works' );
     ok( !has_aud( $r->{access_token}, $API ), 'RS no longer in aud' );
+};
+
+# GHSA-7gwf: on an online refresh (no offline_access) the RS access rules
+# must be evaluated against the token subject's attributes. Before the fix the
+# rules saw an empty session, so an RS whose rule reads a positive attribute
+# ($uid eq "french") was wrongly dropped on refresh.
+subtest 'online refresh evaluates RS rules with the user session' => sub {
+    my $t = grant( 'french', 'listed', 'openid', $ATTR );
+    ok( has_aud( $t->{access_token}, $ATTR ), 'code grant: RS in aud' );
+    ok( $t->{refresh_token}, 'online refresh token issued' );
+
+    my $r = refresh( 'listed', $t->{refresh_token} );
+    ok( has_aud( $r->{access_token}, $ATTR ),
+        'online refresh keeps the RS whose rule the user still satisfies' );
+};
+
+# GHSA-f9fr: the RS scope rules must run even when the request carries no
+# `resource`, because the token already carries the RS audience (here the RS
+# is its own client, so its identifier is on every token it issues). Before
+# the fix, leaving out `resource` skipped the rule and the scope passed.
+subtest 'RS scopes are gated even without a resource param' => sub {
+    my $t = grant( 'french', 'selfgate', 'openid self:read' );    # no resource
+    my %s = scopes( 'selfgate', $t->{access_token} );
+    ok( $s{'self:read'}, 'allowed user keeps the RS scope' );
+
+    $t = grant( 'dwho', 'selfgate', 'openid self:read' );         # no resource
+    my %sd = scopes( 'selfgate', $t->{access_token} );
+    ok( $sd{openid},       'other scopes kept' );
+    ok( !$sd{'self:read'}, 'RS scope stripped for the denied user' );
 };
 
 clean_sessions();
