@@ -1233,5 +1233,48 @@ subtest 'federation confKey is injective and collisions refused (GHSA-55pg)' =>
         'lazy resolution refuses to overwrite a foreign confKey' );
   };
 
+# GHSA-55pg regression: an RP registered before the key became injective
+# lives under the legacy key, carrying its federation entity ID. Its
+# re-registration must not be reported as a conflict with itself — the
+# conflict check has to skip the entry _federatedRP would reuse, whichever
+# key (legacy or injective) it sits under.
+subtest 'a legacy federated entry is not a self-conflict (GHSA-55pg)' => sub {
+    my $oidc   = $plugin->oidc;
+    my $entity = 'https://legacy-fed.example.com';
+    my $legacy = $plugin->_legacyFederationConfKey($entity);
+
+    # A federated entry left under the legacy key by an older registration.
+    local $oidc->rpOptions->{$legacy} = {
+        oidcRPMetaDataOptionsClientID           => $entity,
+        oidcRPMetaDataOptionsFederationEntityId => $entity,
+        oidcRPMetaDataOptionsRedirectUris => 'https://legacy-fed.example.com/cb',
+    };
+
+    is( $plugin->_federatedRP($entity), $legacy,
+        'the legacy entry is recognised as the federated RP' );
+    ok( !$plugin->_federationRegistrationConflict($entity),
+        're-registering an existing legacy federated RP is not a conflict' );
+
+    # A foreign RP occupying the legacy key (not a federated entry for this
+    # entity) must still be reported as a conflict.
+    local $oidc->rpOptions->{$legacy} = {
+        oidcRPMetaDataOptionsClientID           => $entity,
+        oidcRPMetaDataOptionsFederationEntityId => 'https://foreign.example',
+    };
+    is( $plugin->_federationRegistrationConflict($entity), $legacy,
+        'a foreign RP occupying the legacy key is still a conflict' );
+};
+
+# GHSA-55pg: the injective suffix must be wide enough to resist a birthday
+# search (a 64-bit prefix was too short). The hash is the SHA-256 of the raw
+# entity ID, kept to at least 128 bits (32 hex chars).
+subtest 'the injective confKey suffix is at least 128 bits (GHSA-55pg)' => sub {
+    my $key    = $plugin->_federationConfKey('https://hash.example.com');
+    my ($hex)  = $key =~ /-([0-9a-f]+)\z/;
+    ok( $hex, 'the key ends with a hex suffix' );
+    ok( length($hex) >= 32, 'the hex suffix is at least 128 bits' )
+      or diag("suffix length is " . length( $hex // '' ));
+};
+
 clean_sessions();
 done_testing();

@@ -601,8 +601,15 @@ sub _federationRegistrationConflict {
     my ( $self, $entity_id ) = @_;
     my $key = $self->_federationConfKey($entity_id);
 
+    # The federated entry we would reuse is never a conflict with itself. It
+    # may sit under the legacy key (registered before the key became
+    # injective), so skip whatever _federatedRP recognises, not just the new
+    # key — otherwise an existing federated RP could no longer re-register
+    # (GHSA-55pg).
+    my $owned = $self->_federatedRP($entity_id) // '';
+
     for my $rp ( keys %{ $self->oidc->rpOptions || {} } ) {
-        next if $rp eq $key;
+        next if $rp eq $key or ( length $owned and $rp eq $owned );
         my $opts   = $self->oidc->rpOptions->{$rp} || {};
         my $client = $opts->{oidcRPMetaDataOptionsClientID} || '';
         my $fed    = $opts->{oidcRPMetaDataOptionsFederationEntityId} || '';
@@ -625,9 +632,11 @@ sub _federationConfKey {
     # every non-ASCII byte all map to "_"), so distinct entity IDs could share
     # a key and one federation member could overwrite another RP's runtime
     # configuration. Append a hash of the raw entity ID to make the key
-    # injective (GHSA-55pg).
+    # injective (GHSA-55pg). The suffix keeps 128 bits of SHA-256: 64 bits
+    # (16 hex) fell to a birthday search, which could force two entity IDs to
+    # share a key and let one overwrite the other's entry on registration.
     my $key = $self->_legacyFederationConfKey($entity_id);
-    $key .= '-' . substr( sha256_hex($entity_id), 0, 16 );
+    $key .= '-' . substr( sha256_hex($entity_id), 0, 32 );
     return $key;
 }
 

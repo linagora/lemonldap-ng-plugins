@@ -100,6 +100,16 @@ claim refuses the chain, and `superset_of` is a check rather than an
 addition. `redirect_uris`, `response_types` and `grant_types` must be arrays
 of non-empty strings before a virtual RP is built.
 
+Each `redirect_uri` must use `https`, or `http` on the loopback address
+`127.0.0.1` for native apps; any other scheme (including non-loopback
+`http://`) refuses the virtual RP. Deployments that relied on plain `http`
+redirect URIs for internal federated RPs must move them to `https`.
+
+The virtual RP is stored under a per-entity `confKey` derived from the
+sanitised entity ID plus a 128-bit prefix of its SHA-256, so two entity IDs
+that sanitise alike can no longer share an entry; an entry already owned by
+another entity is never overwritten.
+
 Entity identifiers, authority hints and fetch URLs must be `https` URLs
 without query or fragment, and the `sub` parameter is encoded with
 `URI->query_form`. A resolution is limited to 20 fetches, 5 authority hints
