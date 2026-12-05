@@ -75,7 +75,7 @@ my $rp_entity_config_payload = {
         openid_relying_party => {
             client_id     => $rp_entity_id,
             client_name   => 'Federated RP',
-            redirect_uris => ['http://rp-fed.example.com/callback'],
+            redirect_uris => ['https://rp-fed.example.com/callback'],
             response_types => ['code'],
             grant_types    => ['authorization_code'],
             token_endpoint_auth_method => 'none',
@@ -126,7 +126,7 @@ my $ta_sub_statement_payload = {
         openid_relying_party => {
             client_id     => $rp_entity_id,
             client_name   => 'Federated RP',
-            redirect_uris => ['http://rp-fed.example.com/callback'],
+            redirect_uris => ['https://rp-fed.example.com/callback'],
             response_types => ['code'],
             grant_types    => ['authorization_code'],
             token_endpoint_auth_method => 'none',
@@ -460,7 +460,7 @@ $query = buildForm( {
     scope         => 'openid',
     client_id     => $rp_entity_id,
     state         => 'xyzstate',
-    redirect_uri  => 'http://rp-fed.example.com/callback',
+    redirect_uri  => 'https://rp-fed.example.com/callback',
 } );
 
 ok(
@@ -491,7 +491,7 @@ ok(
 
 # Now expect redirect with authorization code
 my ($redirect_url) =
-  expectRedirection( $res, qr#(http://rp-fed\.example\.com/callback\?.*)# );
+  expectRedirection( $res, qr#(https://rp-fed\.example\.com/callback\?.*)# );
 ok( $redirect_url, "Got redirect to federated RP callback" );
 like( $redirect_url, qr/\bcode=/, "Redirect contains authorization code" );
 like( $redirect_url, qr/\bstate=xyzstate\b/, "Redirect contains state" );
@@ -1171,6 +1171,67 @@ subtest 'federated registration refuses an unresolved chain' => sub {
     );
     is( $res->[0], 400, 'an unknown entity is refused' );
 };
+
+subtest 'a non-https redirect_uri gives no RP (GHSA-f952)' => sub {
+    my $saved = $rp_entity_config_jwt;
+    my $meta  = $rp_entity_config_payload->{metadata}{openid_relying_party};
+
+    # javascript: scheme, and non-loopback http, must both be refused on the
+    # lazy path (only loopback http and https are accepted).
+    for my $bad (
+        ['javascript:alert(document.domain)'],
+        ['http://rp-fed.example.com/callback'],
+      )
+    {
+        $rp_entity_config_jwt = encode_jwt(
+            payload => to_json( {
+                    %$rp_entity_config_payload,
+                    metadata => {
+                        openid_relying_party =>
+                          { %$meta, redirect_uris => $bad }
+                    },
+            } ),
+            alg           => 'RS256',
+            key           => $rp_pk,
+            extra_headers =>
+              { typ => 'entity-statement+jwt', kid => 'rp-fed-key-1' },
+        );
+        my %config;
+        eval {
+            $plugin->resolveRPFromFederation( undef, $rp_entity_id, \%config );
+            1;
+        } or diag $@;
+        ok( !$config{confKey}, "no virtual RP for redirect_uri $bad->[0]" );
+    }
+
+    $rp_entity_config_jwt = $saved;
+};
+
+subtest 'federation confKey is injective and collisions refused (GHSA-55pg)' =>
+  sub {
+
+    # The sanitising substitution alone mapped these two entity IDs to one key
+    isnt(
+        $plugin->_federationConfKey('https://saas.example/t/acme.corp'),
+        $plugin->_federationConfKey('https://saas.example/t/acme_corp'),
+        'entity IDs that sanitise alike get distinct keys'
+    );
+
+    # An entry already occupying this entity's key, owned by another entity,
+    # must not be overwritten by a lazy resolution.
+    my $key = $plugin->_federationConfKey($rp_entity_id);
+    local $plugin->oidc->rpOptions->{$key} = {
+        oidcRPMetaDataOptionsClientID           => 'https://someone.else',
+        oidcRPMetaDataOptionsFederationEntityId => 'https://someone.else',
+    };
+    my %config;
+    eval {
+        $plugin->resolveRPFromFederation( undef, $rp_entity_id, \%config );
+        1;
+    } or diag $@;
+    ok( !$config{confKey},
+        'lazy resolution refuses to overwrite a foreign confKey' );
+  };
 
 clean_sessions();
 done_testing();
