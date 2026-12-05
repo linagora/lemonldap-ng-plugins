@@ -55,6 +55,17 @@ Plugins are installed into existing LemonLDAP::NG directories:
 
 =back
 
+The archive layout is enforced at install time (GHSA-wqq5), independently of
+the GPG/SHA verification: Perl is accepted only as C<Lemonldap/NG/*.pm> files
+under C<lib/>, and manager and autoload extensions only as C<.json>. In
+particular a C<.pm> manager extension is B<no longer installable from a
+store>: C<llng-build-manager-files> would C<eval> it as root, so a store may
+only ship JSON manager extensions. Locally authored C<.pm> extensions placed
+by an administrator in F<manager-overrides.d> keep working; only the store
+install path is restricted. An archive may still carry directories that are
+never installed (for example C<examples/>, C<scripts/>, C<debian/>); they are
+ignored, not rejected.
+
 After installation, C<llng-build-manager-files> is called automatically
 (if available) to regenerate the manager configuration.
 
@@ -175,7 +186,11 @@ L<https://lemonldap-ng.org/>
 
 =head1 AUTHORS
 
+=over 4
+
 =item Xavier Guimard L<yadd@debian.org>
+
+=back
 
 =head1 LICENSE
 

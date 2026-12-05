@@ -53,6 +53,29 @@ my $url = make_store(
             files => { 'lib/Lemonldap/NG/Sneaky.pmc' => "1;\n" },
         },
 
+        # Code under a served data sink (not in @INC, not eval'd) is still
+        # refused as defence in depth.
+        {
+            name    => 'evilstatic',
+            version => '1.0',
+            signer  => $key,
+            files   => { 'portal-static/pwn.pm' => "1;\n" },
+        },
+
+        # The publish workflow tars the whole plugin tree (minus */t), so an
+        # archive legitimately carries directories that are never installed.
+        # They must be ignored, not rejected.
+        {
+            name    => 'sidecar',
+            version => '1.0',
+            signer  => $key,
+            files   => {
+                'examples/demo.pl' => "#!/usr/bin/perl\n1;\n",
+                'scripts/setup.sh' => "#!/bin/sh\necho hi\n",
+                'debian/control'   => "Source: sidecar\n",
+            },
+        },
+
         # GHSA-xgmj: the archive's plugin.json disagrees with the index entry
         {
             name    => 'misname',
@@ -82,9 +105,10 @@ is( $c, 0, 'a well-formed plugin installs' ) or diag $o;
 
 # --- GHSA-wqq5 ------------------------------------------------------------
 for my $t (
-    [ 'evilmo',  qr/layout rejected/i, 'a .pm under manager-overrides/' ],
-    [ 'evillib', qr/layout rejected/i, 'Perl outside Lemonldap::NG::' ],
-    [ 'evilext', qr/layout rejected/i, 'a non-.pm sink under lib/' ],
+    [ 'evilmo',     qr/layout rejected/i, 'a .pm under manager-overrides/' ],
+    [ 'evillib',    qr/layout rejected/i, 'Perl outside Lemonldap::NG::' ],
+    [ 'evilext',    qr/layout rejected/i, 'a non-.pm sink under lib/' ],
+    [ 'evilstatic', qr/layout rejected/i, 'code under portal-static/' ],
   )
 {
     my ( $name, $re, $what ) = @$t;
@@ -93,6 +117,14 @@ for my $t (
     like( $out, $re, "... reported as a layout rejection ($what)" );
     ok( !-e "$env->{autoload}/$name.json", "... nothing installed ($what)" );
 }
+
+# A plugin that also ships non-install directories (examples/, scripts/,
+# debian/) installs: those are ignored, not rejected.
+( $c, $o ) = run_store( $env, {}, 'install', 'sidecar' );
+is( $c, 0, 'a plugin shipping examples/, scripts/, debian/ installs' )
+  or diag $o;
+ok( -e "$env->{autoload}/sidecar.json",
+    '... its autoload JSON is still installed' );
 
 # --- GHSA-xgmj: archive/index binding -------------------------------------
 ( $c, $o ) = run_store( $env, {}, 'install', 'misname' );

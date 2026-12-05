@@ -123,29 +123,36 @@ sub extractAndValidate {
         }
     }
 
-    # Strict whole-tree validation. A store archive that passed GPG/SHA
-    # verification is still only as trusted as the store it came from; enforce
-    # the documented install layout so that even a malicious or compromised
-    # store cannot (GHSA-wqq5):
+    # Validate the files that will actually be installed. A store archive that
+    # passed GPG/SHA verification is still only as trusted as the store it came
+    # from; enforce the documented install layout so that even a malicious or
+    # compromised store cannot (GHSA-wqq5):
     #   - drop Perl code outside the Lemonldap::NG:: namespace or under a
     #     non-".pm" extension (.pmc/.so/...) into @INC via lib/;
     #   - ship a ".pm" in manager-overrides/, which rebuildManager would then
     #     eval as root;
-    #   - smuggle a non-regular file, or files under an unexpected top-level
-    #     directory that maps to another install sink.
-    # Directories that only receive data (templates, static, translations) are
-    # still checked for regular-file-ness and a safe extension where they feed
-    # a loader.
+    #   - smuggle a non-regular file into an install sink.
+    # Only the directories installFiles() actually copies are install sinks.
+    # The publish workflow ships the whole plugin tree (minus */t), so an
+    # archive can also carry directories that are never installed (examples/,
+    # scripts/, debian/, ...) and root files (README, CHANGELOG, ...); those
+    # are ignored here rather than rejected, since installFiles() never copies
+    # them. Data sinks that are only served (templates, static) are not in
+    # @INC and not eval'd, but still refuse Perl/CGI code as defence in depth.
     my %DIR_RULES = (
         lib                 => qr{\ALemonldap/NG/[\w-]+(?:/[\w-]+)*\.pm\z},
         'manager-overrides' => qr{\A[\w-]+(?:/[\w-]+)*\.json\z},
         autoload            => qr{\A[\w-]+(?:/[\w-]+)*\.json\z},
         'portal-translations' => qr{\A[\w-]+(?:/[\w-]+)*\.json\z},
     );
-    my %KNOWN_TOP = map { $_ => 1 } (
-        keys %DIR_RULES,
-        qw(portal-templates portal-static manager-static manager-templates),
-    );
+
+    # Top-level directories that installFiles() copies: the %DIR_MAP sinks plus
+    # portal-translations (merged separately). A file outside them is ignored.
+    my %INSTALL_TOP =
+      ( ( map { $_ => 1 } keys %DIR_MAP ), 'portal-translations' => 1 );
+
+    # Executable code refused in the data sinks that have no positive rule.
+    my $CODE_EXT = qr{\.(?:pm|pmc|pl|pod|cgi|so|phtml|psgi)\z}i;
 
     my @offending;
     File::Find::find( {
@@ -154,8 +161,14 @@ sub extractAndValidate {
                 ( my $rel = $path ) =~ s|^\Q$plugin_dir\E/?||;
                 return unless length $rel;    # the plugin root itself
 
-                # Every member must be a plain regular file or a directory:
-                # no symlink, device, fifo, etc.
+                # Not under an install sink (other top-level directory or a
+                # root file): never copied, so not our concern.
+                return unless $rel =~ m{/};
+                my ($top) = split m{/}, $rel, 2;
+                return unless $INSTALL_TOP{$top};
+
+                # Within an install sink, every member must be a plain regular
+                # file: no symlink, device, fifo, etc.
                 if ( -l $path ) {
                     push @offending, "$rel (symlink)";
                     return;
@@ -167,23 +180,12 @@ sub extractAndValidate {
                     return;
                 }
 
-                # Top-level files: only the known metadata/docs
-                if ( $rel !~ m{/} ) {
-                    push @offending, $rel
-                      unless $rel =~ m{\A(?:plugin\.json|README(?:\.[\w.]+)?
-                            |LICEN[CS]E(?:\.[\w.]+)?|CHANGELOG(?:\.[\w.]+)?)\z}x;
-                    return;
-                }
-
-                my ($top) = split m{/}, $rel, 2;
-                unless ( $KNOWN_TOP{$top} ) {
-                    push @offending,
-                      "$rel (unexpected top-level directory '$top')";
-                    return;
-                }
+                ( my $within = $rel ) =~ s|\A\Q$top\E/||;
                 if ( my $rule = $DIR_RULES{$top} ) {
-                    ( my $within = $rel ) =~ s|\A\Q$top\E/||;
                     push @offending, $rel unless $within =~ $rule;
+                }
+                elsif ( $within =~ $CODE_EXT ) {
+                    push @offending, "$rel (executable code in a data sink)";
                 }
             },
             no_chdir => 1,
@@ -195,7 +197,8 @@ sub extractAndValidate {
             0,
             "Archive layout rejected: files outside the allowed install "
               . "layout (Perl only as Lemonldap/NG/*.pm under lib/, JSON only "
-              . "under manager-overrides/, autoload/, portal-translations/): "
+              . "under manager-overrides/, autoload/, portal-translations/, no "
+              . "code under the served template/static sinks): "
               . join( ', ', @offending ),
             undef
         );
