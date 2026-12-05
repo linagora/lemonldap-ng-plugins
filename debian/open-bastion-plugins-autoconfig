@@ -255,9 +255,14 @@ sub ensure_oidc_service {
         oidcServiceMetaDataRegistrationURI  => 'register',
         oidcServiceMetaDataCheckSessionURI  => 'check_session',
         oidcServiceMetaDataRevokeURI        => 'revoke',
+        # The PAM RP uses only the device grant, which needs none of the
+        # redirect-based flows. Enable only the authorization code flow and
+        # leave the implicit and hybrid flows at LLNG's secure default (off):
+        # turning them on portal-wide made every RP accept
+        # `response_type=id_token token`, delivering tokens in the URL fragment
+        # with no client auth and no PKCE (GHSA-fh2m). The checklist below warns
+        # if an earlier run, or the admin, left them on.
         oidcServiceAllowAuthorizationCodeFlow => 1,
-        oidcServiceAllowImplicitFlow        => 1,
-        oidcServiceAllowHybridFlow          => 1,
 
         oidcServiceDeviceAuthorizationExpiration     => 600,
         oidcServiceDeviceAuthorizationPollingInterval => 5,
@@ -342,9 +347,20 @@ sub _is_open        { my $v = _trim(shift); defined $v && $v eq '1' }
 sub _is_placeholder { my $v = _trim(shift); !defined $v || $v =~ /\A[01]?\z/ }
 sub _is_closed      { my $v = _trim(shift); !defined $v || $v =~ /\A0?\z/ }
 
+# The RP PamAccess actually uses at runtime: an existing pamAccessRp wins over
+# --rp-name (PamAccess reads pamAccessRp, defaulting to 'pam-access'). Every
+# place that creates, locks or reports the PAM RP must agree on this, or a run
+# without the original --rp-name would leave an earlier, differently named RP
+# open (GHSA-pqxv).
+sub effective_rp {
+    my ($conf) = @_;
+    my $r = _trim( $conf->{pamAccessRp} );
+    return ( defined $r && length $r ) ? $r : $opt{'rp-name'};
+}
+
 sub ensure_pam_rp {
     my ($conf) = @_;
-    my $rp   = $opt{'rp-name'};
+    my $rp   = effective_rp($conf);
     my $rule = server_admin_rule();
 
     my $opts = {
@@ -528,10 +544,10 @@ sub ensure_pam_access {
     for my $k (sort keys %defaults) {
         set_if_missing($conf, $k, $defaults{$k}, $k);
     }
-    # The RP PamAccess actually uses: an existing pamAccessRp wins over
-    # --rp-name, and the allowlist below must name that one.
-    my $rp = _trim($conf->{pamAccessRp});
-    $rp = $opt{'rp-name'} unless defined $rp && length $rp;
+    # The RP PamAccess actually uses (single source of truth, see
+    # effective_rp): an existing pamAccessRp wins over --rp-name, and the
+    # allowlist below must name that one.
+    my $rp = effective_rp($conf);
 
     # SSH: default-deny, admin fills per-group rules later.
     # Sudo: intentionally not initialised. In an open-bastion deployment
@@ -611,10 +627,24 @@ sub ensure_pam_access {
 # Printed on every run, from the configuration as it stands after the run.
 sub print_checklist {
     my ($conf) = @_;
-    my $rp  = $opt{'rp-name'};
+    my $rp  = effective_rp($conf);
     my $ro  = ($conf->{oidcRPMetaDataOptions} || {})->{$rp} || {};
     my $who = $ro->{oidcRPMetaDataOptionsAllowDeviceAuthorization};
     my @items;
+
+    # Warn if the implicit/hybrid flows are enabled portal-wide (an earlier
+    # version of this script turned them on). They are not needed by the PAM
+    # device grant and weaken every RP (GHSA-fh2m).
+    if ( _is_open( $conf->{oidcServiceAllowImplicitFlow} )
+        || _is_open( $conf->{oidcServiceAllowHybridFlow} ) )
+    {
+        push @items, [ 'RISK', 'The OIDC implicit and/or hybrid flows are '
+              . 'enabled portal-wide (oidcServiceAllowImplicitFlow / '
+              . 'oidcServiceAllowHybridFlow). They are not needed by PAM and '
+              . 'let every RP return tokens in the URL fragment without client '
+              . 'authentication or PKCE. Set both to 0 unless another RP '
+              . 'genuinely requires them.' ];
+    }
 
     if (_is_closed($who)) {
         push @items, ['todo', "Server enrollment on RP '$rp' denies "
