@@ -2,7 +2,8 @@ package Lemonldap::NG::Portal::Plugins::OpenIDFederation;
 
 use strict;
 use Mouse;
-use JSON qw(from_json to_json);
+use JSON        qw(from_json to_json);
+use Digest::SHA qw(sha256_hex);
 use Lemonldap::NG::Portal::Main::Constants qw(
   PE_OK
   PE_ERROR
@@ -293,8 +294,34 @@ sub resolveRPFromFederation {
         return PE_OK unless $self->_stringArray( $rp_metadata->{$key} );
     }
 
+    # The lazy path skips core dynamic-registration's scheme check. Refuse a
+    # redirect URI whose scheme is not https (http only on loopback), so a
+    # javascript:/data: URI cannot reach the redirect allowlist (GHSA-f952).
+    for my $uri ( @{ $rp_metadata->{redirect_uris} || [] } ) {
+        next if $self->_validRedirectScheme($uri);
+        $self->logger->error(
+            "Federation: refusing a redirect_uri with a non-https scheme ($uri)"
+        );
+        return PE_OK;
+    }
+
     # Build a virtual RP configuration
     my $confKey = $self->_federationConfKey($client_id);
+
+    # Never overwrite another entity's runtime or configured RP entry that
+    # shares this key: the key is now injective, but an admin-configured RP
+    # could still occupy it (GHSA-55pg).
+    my $existing = $self->oidc->rpOptions->{$confKey}
+      || ( $self->conf->{oidcRPMetaDataOptions} || {} )->{$confKey};
+    if ( ref $existing eq 'HASH' ) {
+        my $owner = $existing->{oidcRPMetaDataOptionsFederationEntityId} || '';
+        my $cid   = $existing->{oidcRPMetaDataOptionsClientID}           || '';
+        if ( $owner ne $client_id and $cid ne $client_id ) {
+            $self->logger->error( "Federation: confKey $confKey already in use "
+                  . "by another entity; refusing to resolve $client_id" );
+            return PE_OK;
+        }
+    }
 
     $config->{confKey} = $confKey;
     $config->{options} = {
@@ -552,13 +579,20 @@ sub _validFederationMetadata {
 # uses it), so that option alone is not proof of ownership.
 sub _federatedRP {
     my ( $self, $entity_id ) = @_;
-    my $key  = $self->_federationConfKey($entity_id);
-    my $opts = $self->oidc->rpOptions->{$key};
-    return
-      unless ref $opts eq 'HASH'
-      && ( $opts->{oidcRPMetaDataOptionsFederationEntityId} || '' ) eq
-      $entity_id;
-    return $key;
+
+    # Accept both the injective key and the legacy lossy one, so entries
+    # registered before the key became injective keep being recognised
+    # (GHSA-55pg).
+    for my $key ( $self->_federationConfKey($entity_id),
+        $self->_legacyFederationConfKey($entity_id) )
+    {
+        my $opts = $self->oidc->rpOptions->{$key};
+        return $key
+          if ref $opts eq 'HASH'
+          && ( $opts->{oidcRPMetaDataOptionsFederationEntityId} || '' ) eq
+          $entity_id;
+    }
+    return;
 }
 
 # Return the RP that already uses this entity ID without being a federated
@@ -567,8 +601,15 @@ sub _federationRegistrationConflict {
     my ( $self, $entity_id ) = @_;
     my $key = $self->_federationConfKey($entity_id);
 
+    # The federated entry we would reuse is never a conflict with itself. It
+    # may sit under the legacy key (registered before the key became
+    # injective), so skip whatever _federatedRP recognises, not just the new
+    # key — otherwise an existing federated RP could no longer re-register
+    # (GHSA-55pg).
+    my $owned = $self->_federatedRP($entity_id) // '';
+
     for my $rp ( keys %{ $self->oidc->rpOptions || {} } ) {
-        next if $rp eq $key;
+        next if $rp eq $key or ( length $owned and $rp eq $owned );
         my $opts   = $self->oidc->rpOptions->{$rp} || {};
         my $client = $opts->{oidcRPMetaDataOptionsClientID} || '';
         my $fed    = $opts->{oidcRPMetaDataOptionsFederationEntityId} || '';
@@ -586,9 +627,36 @@ sub _federationRegistrationConflict {
 
 sub _federationConfKey {
     my ( $self, $entity_id ) = @_;
-    my $key = 'federation-' . $entity_id;
-    $key =~ s/[^a-zA-Z0-9_-]/_/g;
+
+    # The sanitising substitution is not injective (".", "/", ":", "%" and
+    # every non-ASCII byte all map to "_"), so distinct entity IDs could share
+    # a key and one federation member could overwrite another RP's runtime
+    # configuration. Append a hash of the raw entity ID to make the key
+    # injective (GHSA-55pg). The suffix keeps 128 bits of SHA-256: 64 bits
+    # (16 hex) fell to a birthday search, which could force two entity IDs to
+    # share a key and let one overwrite the other's entry on registration.
+    my $key = $self->_legacyFederationConfKey($entity_id);
+    $key .= '-' . substr( sha256_hex($entity_id), 0, 32 );
     return $key;
+}
+
+# The pre-GHSA-55pg key: kept so existing registrations still resolve.
+sub _legacyFederationConfKey {
+    my ( $self, $entity_id ) = @_;
+    ( my $key = 'federation-' . $entity_id ) =~ s/[^a-zA-Z0-9_-]/_/g;
+    return $key;
+}
+
+# A federated redirect URI must be https, or http on loopback for native apps.
+# Leading ASCII whitespace is stripped first, as browsers ignore it.
+sub _validRedirectScheme {
+    my ( $self, $uri ) = @_;
+    return 0 unless defined $uri and !ref $uri;
+    ( my $u = $uri ) =~ s/^[\x09\x0a\x0c\x0d\x20]+//;
+    return 1 if $u =~ m{^https://}i;
+    return 1
+      if $u =~ m{^http://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|\z)}i;
+    return 0;
 }
 
 sub _findRPByEntityId {
