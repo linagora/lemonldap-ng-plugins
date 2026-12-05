@@ -34,10 +34,32 @@ $Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{bob} = {
     mail => 'bob@m.org',
 };
 
+# A server-controlled localpart with LDAP-filter / userControl-breaking
+# characters would resolve to this account before the fix (GHSA-7pf3)
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'evil*user@atk.org'} = {
+    uid  => 'evil*user@atk.org',
+    cn   => 'Injected',
+    mail => 'evil*user@atk.org',
+};
+
+# Localpart logins used to exercise userControl on a localpart that IS valid
+# per the Matrix grammar: "alice" passes a letters-only userControl, "al.ice"
+# (a dot) passes the localpart grammar but must still be refused by userControl.
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{alice} = {
+    uid => 'alice',
+    cn  => 'Alice',
+};
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'al.ice'} = {
+    uid => 'al.ice',
+    cn  => 'Al Ice',
+};
+
 # Each e<n>.org delegates to an internal target
 my %delegation = (
     'm.org'    => 'host.m.org:678',
     'evil.org' => 'host.evil.org:678',
+    'atk.org'  => 'host.atk.org:678',
+    'uc.org'   => 'host.uc.org:678',
     'e1.org'   => '10.0.0.5:8080',
     'e2.org'   => 'internal.e2.org:443',
     'e3.org'   => 'cgnat.e3.org:443',
@@ -45,7 +67,9 @@ my %delegation = (
     'int.org'  => 'host.int.org:8080',
 );
 my %dns = (
-    ( map { $_ => '198.51.100.1' } qw(m.org host.m.org evil.org host.evil.org) ),
+    ( map { $_ => '198.51.100.1' }
+          qw(m.org host.m.org evil.org host.evil.org atk.org host.atk.org
+          uc.org host.uc.org) ),
     ( map { $_ => '198.51.100.2' } qw(e1.org e2.org e3.org e5.org int.org) ),
     'internal.e2.org' => '10.0.0.5',
     'host.int.org'    => '10.0.0.5',
@@ -66,6 +90,13 @@ my $app = sub {
             'host.evil.org' => {
                 'access_token=alice' => '@alice:m.org',
                 'access_token=bob'   => '@bob:evil.org',
+            },
+            'host.atk.org' => {
+                'access_token=inj' => '@evil*user:atk.org',
+            },
+            'host.uc.org' => {
+                'access_token=ucok'  => '@alice:uc.org',
+                'access_token=ucbad' => '@al.ice:uc.org',
             },
         );
         if ( my $sub = $subs{$name}->{ $req->query_string } ) {
@@ -305,6 +336,64 @@ $res = exchange(
     $op, 'localrp',
     subject_token  => 'alice',
     subject_issuer => 'm.org',
+);
+expectReject( $res, 400 );
+
+# A Matrix server cannot smuggle LDAP-filter metacharacters through the
+# localpart: the resolved login "evil*user@atk.org" would match a directory
+# entry, but the localpart grammar refuses "evil*user" before any lookup
+# (GHSA-7pf3).
+$res = exchange(
+    $op, 'mailrp',
+    subject_token  => 'inj',
+    subject_issuer => 'atk.org',
+);
+expectReject( $res, 400 );
+
+# userControl is the second gate, for a localpart that IS valid per the Matrix
+# grammar. With a letters-only userControl, "alice" is accepted but "al.ice"
+# (a dot -- allowed by the localpart grammar) is refused by userControl. This
+# exercises the userControl branch, which the "evil*user" case above does not
+# reach (the grammar rejects it first).
+my $op2 = LLNG::Manager::Test->new( {
+        ini => {
+            domain                          => 'op.com',
+            portal                          => 'http://auth.op.com',
+            authentication                  => 'Demo',
+            userDB                          => 'Same',
+            userControl                     => '^[a-z]+$',
+            lwpSslOpts                      => { SSL_verify_mode => 0 },
+            customPlugins                   => '::Plugins::MatrixTokenExchange',
+            issuerDBOpenIDConnectActivation => 1,
+            oidcRPMetaDataExportedVars      => { ucrp => { name => "cn" } },
+            oidcRPMetaDataOptions           => {
+                ucrp => rp(
+                    'ucrpid',
+                    oidcRPMetaDataOptionsTokenXAuthorizedMatrix => 'uc.org',
+                ),
+            },
+            oidcServicePrivateKeySig => oidc_key_op_private_sig,
+            oidcServicePublicKeySig  => oidc_cert_op_public_sig,
+        }
+    }
+);
+my $plugin2 = $op2->p->loadedModules->{
+    'Lemonldap::NG::Portal::Plugins::MatrixTokenExchange'};
+$plugin2->paranoidUa->resolver($resolver);
+$plugin2->dnsResolver($resolver);
+
+$res = exchange(
+    $op2, 'ucrpid',
+    subject_token  => 'ucok',
+    subject_issuer => 'uc.org',
+);
+ok( expectJSON($res)->{access_token},
+    'localpart "alice" accepted by a letters-only userControl' );
+
+$res = exchange(
+    $op2, 'ucrpid',
+    subject_token  => 'ucbad',
+    subject_issuer => 'uc.org',
 );
 expectReject( $res, 400 );
 
