@@ -215,23 +215,23 @@ sub handleClientCredentials {
     my ( $self, $req, $infos, $rp ) = @_;
 
     my @resources = $req->param('resource');
-    return PE_OK unless @resources;
-
-    my %seen;
-    @resources = grep { !$seen{$_}++ } @resources;
-    $req->data->{rs_audiences}  = \@resources;
+    if (@resources) {
+        my %seen;
+        @resources = grep { !$seen{$_}++ } @resources;
+        $req->data->{rs_audiences} = \@resources;
+        $self->logger->debug( "OIDCResourceIndicators: Captured resource param "
+              . "for client_credentials: " . join( ', ', @resources ) );
+    }
     $req->data->{rs_grant_type} = 'clientcredentials';
-    $self->logger->debug( "OIDCResourceIndicators: Captured resource param "
-          . "for client_credentials: " . join( ', ', @resources ) );
 
-    my $original_session_info = $req->sessionInfo;
-    $req->sessionInfo($infos);
-
+    # Evaluate the RS scope rules even without a `resource`: the token still
+    # carries the client's own audience, so an RS reachable through it must be
+    # gated (GHSA-f9fr). The client session is passed explicitly so the rules
+    # see the same variables as the client's own rule in core.
     my @scope_values = split( /\s+/, $infos->{_scope} // '' );
-    $self->evaluateRSScopes( $req, \@scope_values, $rp );
+    $self->evaluateRSScopes( $req, \@scope_values, $rp, $infos );
     $infos->{_scope} = join( ' ', @scope_values );
 
-    $req->sessionInfo($original_session_info);
     return PE_OK;
 }
 
@@ -294,15 +294,13 @@ sub handleRefreshRSScopes {
     # The RS access rules see the grant type of the original authorization
     $req->data->{rs_grant_type} = $session_data->{grant_type} // '';
 
-    # For online refresh, $userData is passed; for offline, use $session_data
+    # The RS rules must see the token subject's attributes. On an online
+    # refresh the core passes them as $userData but leaves $req->sessionInfo
+    # as the empty hash it initialises on every request; on an offline refresh
+    # the user data lives in the refresh session. Pass the resolved user info
+    # explicitly to the rule evaluation rather than mutating $req->sessionInfo,
+    # which the core reuses right after this hook (GHSA-7gwf).
     my $user_info = $userData || $session_data;
-
-    # Temporarily set sessionInfo for rule evaluation. Track whether we
-    # actually overrode it so we can restore unconditionally (including
-    # restoring the original undef).
-    my $had_session_info      = defined $req->sessionInfo;
-    my $original_session_info = $req->sessionInfo;
-    $req->sessionInfo($user_info) unless $had_session_info;
 
     if (@resources) {
 
@@ -314,7 +312,7 @@ sub handleRefreshRSScopes {
         # denied RS scopes from @scope_values; persist the filtered list back
         # into the refresh session data so downstream token generation uses
         # only granted scopes.
-        $self->evaluateRSScopes( $req, \@scope_values, $rp );
+        $self->evaluateRSScopes( $req, \@scope_values, $rp, $user_info );
         $session_data->{scope} = join( ' ', @scope_values );
     }
 
@@ -324,7 +322,7 @@ sub handleRefreshRSScopes {
     # grant, and it is filtered again on every refresh, so an RS that
     # accepts the client again gets its audience back.
     else {
-        my $vars = $self->_ruleVariables($req);
+        my $vars = $self->_ruleVariables( $req, $user_info );
         my @kept = grep {
             my $rs_rp = $self->_findRPByAudience($_);
             $rs_rp and $self->_rsAuthorized( $req, $rp, $rs_rp, $vars )
@@ -336,9 +334,6 @@ sub handleRefreshRSScopes {
                   . "session: " . join( ', ', @kept ) );
         }
     }
-
-    # Restore original sessionInfo, even if it was undef
-    $req->sessionInfo($original_session_info) unless $had_session_info;
 
     return PE_OK;
 }
@@ -423,13 +418,24 @@ sub addRSToIntrospection {
 
 # Hook: Evaluate RS scope authorization rules
 sub evaluateRSScopes {
-    my ( $self, $req, $scopeList, $rp ) = @_;
+    my ( $self, $req, $scopeList, $rp, $userinfo ) = @_;
 
-    my $audiences = $req->data->{rs_audiences} // [];
+    # RSes to gate for this request: those named in `resource` (captured into
+    # rs_audiences) plus every RI-enabled RS whose identifier the token will
+    # carry anyway through the client's own audience list (client_id +
+    # AdditionalAudiences). Leaving out `resource` must not skip the RS rules,
+    # since that audience is present regardless (GHSA-f9fr).
+    my %aud_set = map { $_ => 1 } @{ $req->data->{rs_audiences} // [] };
+    if ( $self->oidc->can('getAudiences') ) {
+        for my $a ( @{ $self->oidc->getAudiences($rp) || [] } ) {
+            $aud_set{$a} = 1 if defined $a and $self->_findRPByAudience($a);
+        }
+    }
+    my $audiences = [ keys %aud_set ];
     return PE_OK unless @$audiences;
 
     my @resolved_audiences;
-    my $vars = $self->_ruleVariables($req);
+    my $vars = $self->_ruleVariables( $req, $userinfo );
 
     # Track scope decisions per RS
     my %rs_scope_decisions;    # scope => 1 (granted) or 0 (denied)
@@ -474,7 +480,7 @@ sub evaluateRSScopes {
             # Get the rule, default to '1' (always granted)
             my $rule = $rs_rules->{$scope} // '1';
 
-            my $granted = $self->_evaluateRule( $req, $rule, $rs_rp );
+            my $granted = $self->_evaluateRule( $req, $rule, $rs_rp, $vars );
 
             if ($granted) {
                 $self->logger->debug(
@@ -617,15 +623,16 @@ sub _rsAuthorized {
 # Helper: variables for the RS access rules, as core builds them for the
 # access rule of the client itself: the session plus _oidc_grant_type
 sub _ruleVariables {
-    my ( $self, $req ) = @_;
+    my ( $self, $req, $userinfo ) = @_;
     my $grant_type = $req->data->{rs_grant_type}
       // $req->data->{_oidc_flow} // '';
-    return { %{ $req->sessionInfo || {} }, _oidc_grant_type => $grant_type };
+    return { %{ $userinfo || $req->sessionInfo || {} },
+        _oidc_grant_type => $grant_type };
 }
 
 # Helper: Evaluate a Perl rule
 sub _evaluateRule {
-    my ( $self, $req, $rule, $rp ) = @_;
+    my ( $self, $req, $rule, $rp, $vars ) = @_;
 
     # Simple cases
     return 1 if $rule eq '1' || lc($rule) eq 'accept';
@@ -651,8 +658,10 @@ sub _evaluateRule {
         $self->_ruleSubs->{$rule} = $sub;
     }
 
-    # Evaluate the rule with session data
-    my $result = eval { $sub->( $req, $req->sessionInfo ) };
+    # Evaluate the rule with the resolved user variables (the refresh and
+    # client_credentials paths pass them explicitly; on authorize they come
+    # from $req->sessionInfo through _ruleVariables)
+    my $result = eval { $sub->( $req, $vars // $req->sessionInfo ) };
     if ($@) {
         $self->logger->error(
             "OIDCResourceIndicators: Error evaluating rule '$rule': $@");
