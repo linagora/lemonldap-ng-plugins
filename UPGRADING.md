@@ -7,6 +7,34 @@ by replacing the files.
 The full list of changes is in [CHANGELOG.md](CHANGELOG.md) — this document is
 the subset that requires a decision.
 
+## v0.7.5
+
+- **oidc-federation**: a federated `redirect_uri` must now be `https` (or
+  `http` on the loopback address). Move any internal federated RP still on
+  plain `http` to `https` before upgrading, or its registration is refused.
+  Stored entries from earlier releases keep working — the legacy `confKey` is
+  still resolved, so no re-registration is needed.
+- **oidc-grant-management**: revoking a grant now invalidates the refresh
+  tokens issued under it; the client's next refresh gets `invalid_grant` and
+  it must re-authorize. Access tokens already issued stay valid until they
+  expire.
+- **krb-provisioning**: if `krbPrincipalAttribute` is set, the attribute must
+  be in `exportedVars`/`ldapExportedVars`; the principal is read from the
+  resolved user entry, and provisioning is **skipped** (not fallen back to the
+  typed login) when the attribute is unavailable. Leave it empty to keep using
+  the login.
+- **oidc-ciba**, **oidc-id-jag**: the login resolved from a hint / assertion
+  subject is matched against `userControl`. The default `^[\w\.\-@]+$` is
+  safe; if you set a custom `userControl`, **keep it anchored** — an unanchored
+  pattern would let a crafted value through.
+- **matrix**: a token exchange is refused when the login is not a valid Matrix
+  localpart, and the client must be confidential. Check that the RP used for
+  the Matrix bridge is not public and that its logins map to valid localparts.
+- **store**: installing from a store now enforces the archive layout — a store
+  can no longer ship a `.pm` manager component (JSON only), an install is
+  refused unless the archive names the requested plugin and version, and a
+  downgrade needs `--force`. Locally-authored `.pm` plugins are unaffected.
+
 ## v0.7.3
 
 - **pacc** in strict mode (`paccStrictNativeClientOnly`, on by default)

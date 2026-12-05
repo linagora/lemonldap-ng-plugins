@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.7.5 - 2026-12-05
+
+Touched plugins bumped to **0.7.5** in lockstep. Security release from the
+draft GHSA advisories — several components now refuse input they used to
+accept; **check [UPGRADING.md](UPGRADING.md#v075) before deploying**.
+
+- **oidc-ciba**, **oidc-id-jag**: the login from a `login_hint` / mapped
+  subject is matched against `userControl` before any backend lookup, closing
+  an LDAP filter-injection path (GHSA-gjp9).
+- **oidc-federation**: a federated `redirect_uri` must be `https` (or `http`
+  on loopback), and the per-entity `confKey` is injective; a legacy federated
+  entry is no longer a self-conflict (GHSA-f952, GHSA-55pg).
+- **oidc-resource-indicators**: RS scope rules are evaluated on online refresh
+  and for client-credentials, fixing a regression that stripped them
+  (GHSA-7gwf, GHSA-f9fr).
+- **oidc-grant-management**: revoking a grant now also stops its refresh
+  tokens — the next refresh gets `invalid_grant` (GHSA-4q83).
+- **oidc-global-scopes**: a global-scope claim an RP does not export is
+  formatted per request, not written into the shared RP map (GHSA-pj8g).
+- **matrix**: the Matrix localpart is validated and the token-exchange client
+  must be confidential (GHSA-7pf3, GHSA-x42c).
+- **krb-provisioning**: the principal is read from the resolved user entry,
+  not the typed login; `krbPrincipalAttribute` must be exported (GHSA-rjgx).
+- **pacc**: strict mode also refuses a native `client_name` carrying markup
+  (GHSA-7xh8).
+- **new-manager**: explorer query node values are URL-encoded, `*` included
+  (GHSA-gr7j).
+- **store**: the installer enforces the archive layout, refuses a `.pm`
+  manager component from a store, and binds an install to the requested
+  plugin name and version (GHSA-wqq5, GHSA-xgmj).
+- **open-bastion-plugins-autoconfig**: never enables implicit/hybrid flows and
+  follows `pamAccessRp` everywhere (GHSA-fh2m, GHSA-pqxv).
+
 ## v0.7.4 - 2026-12-04
 
 Touched plugins bumped to **0.7.4** in lockstep (`reports` to **1.0.3**).
