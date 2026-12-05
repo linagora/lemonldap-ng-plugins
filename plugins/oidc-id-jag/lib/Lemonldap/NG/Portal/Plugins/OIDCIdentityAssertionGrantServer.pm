@@ -417,6 +417,20 @@ sub _consumeJti {
 sub _lookupUser {
     my ( $self, $req, $user, $op ) = @_;
 
+    return unless defined $user && !ref $user && length $user;
+
+    # The subject identifier (mapped claim) reaches the UserDB filter directly
+    # (getUser below). Every core entry point matches a login against
+    # userControl first; without it an LDAP/AD backend turns it into a
+    # filter-injection oracle, and a user-chosen claim can resolve to another
+    # local user (GHSA-gjp9). Refuse the value before any backend call.
+    my $control = $self->conf->{userControl};
+    if ( defined $control and length $control and $user !~ /$control/ ) {
+        $self->userLogger->warn(
+            "ID-JAG: subject identifier rejected by userControl");
+        return;
+    }
+
     $req->user($user);
     $req->sessionInfo( {} );
     $req->steps(

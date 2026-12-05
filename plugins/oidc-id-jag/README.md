@@ -260,6 +260,16 @@ The asserted subject is then resolved through the local user backends
 authentication happens, the provider already vouched for the user. The relying
 party access rule is evaluated last, with `_oidc_grant_type` set to `idjag`.
 
+Before that resolution the subject identifier (the mapped
+`oidcOPMetaDataOptionsIdJagUserAttribute` claim) is matched against
+`userControl`, exactly as the core does for an interactive login: a value the
+pattern rejects never reaches the backend filter. For this to be safe
+`userControl` **must stay anchored** (the default `^[\w\.\-@]+$` is): an
+unanchored custom pattern such as `[\w.@-]+` matches any substring and would
+let a crafted claim carrying filter metacharacters through, or let it resolve
+to another local user — re-opening the injection path this check closes
+(GHSA-gjp9).
+
 `authorization_details` carried by the assertion are copied onto the access
 token session, so `oidc-rar` surfaces them on introspection.
 

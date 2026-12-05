@@ -918,6 +918,17 @@ sub _lookupUser {
 
     return unless defined $user && !ref $user && length $user;
 
+    # The login_hint reaches the UserDB filter directly (getUser below). Every
+    # core entry point matches a login against userControl first; without it an
+    # LDAP/AD backend turns login_hint into a filter-injection oracle
+    # (GHSA-gjp9). Refuse the hint before any backend call.
+    my $control = $self->conf->{userControl};
+    if ( defined $control and length $control and $user !~ /$control/ ) {
+        $self->userLogger->warn(
+            "CIBA: login_hint rejected by userControl");
+        return;
+    }
+
     $req->user($user);
     $req->sessionInfo( {} );
     if ( my $choice = $self->conf->{oidcServiceCibaChoice} ) {

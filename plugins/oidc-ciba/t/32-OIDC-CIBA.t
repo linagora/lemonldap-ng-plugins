@@ -15,6 +15,16 @@ BEGIN {
 
 my $debug = 'error';
 
+# A login_hint carrying an LDAP-filter / userControl-breaking character must be
+# refused before any backend lookup; this account would otherwise resolve and
+# reach the authentication channel (GHSA-gjp9).
+require Lemonldap::NG::Portal::UserDB::Demo;
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'d*who'} = {
+    uid  => 'd*who',
+    cn   => 'Star',
+    mail => 'star@op.com',
+};
+
 # Track CIBA notification requests
 my @ciba_notifications;
 
@@ -312,6 +322,32 @@ subtest "CIBA unknown login_hint" => sub {
     );
     expectReject( $res, 400, 'unknown_user_id' );
     is( scalar(@ciba_notifications), 0, 'the channel is not called' );
+};
+
+subtest "CIBA login_hint rejected by userControl" => sub {
+
+    # 'd*who' would match the demo account added above before the fix; the
+    # others are LDAP filter metacharacter payloads. All must be refused
+    # before any backend lookup, so the channel is never called (GHSA-gjp9).
+    for my $hint ( 'd*who', 'dwho)(cn=D*', '*' ) {
+        @ciba_notifications = ();
+        my $query = buildForm( {
+                client_id     => 'rpid',
+                client_secret => 'rpsecret',
+                scope         => 'openid',
+                login_hint    => $hint,
+            }
+        );
+        my $r = $op->_post(
+            "/oauth2/bc-authorize",
+            IO::String->new($query),
+            accept => 'application/json',
+            length => length($query),
+        );
+        expectReject( $r, 400, 'unknown_user_id' );
+        is( scalar(@ciba_notifications),
+            0, "login_hint '$hint': no backend lookup, channel not called" );
+    }
 };
 
 subtest "CIBA invalid id_token_hint and login_hint_token" => sub {
