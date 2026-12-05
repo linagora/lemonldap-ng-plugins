@@ -93,15 +93,33 @@ sub init {
 sub provision {
     my ( $self, $req ) = @_;
 
-    # Resolve the login used to derive the principal. At this stage (before
-    # setSessionInfo) $req->{user} holds the validated login; sessionInfo holds
-    # only what the UserDB populated during getUser. If krbPrincipalAttribute
-    # is set but not yet available, fall back to the login.
-    my $attr = $self->conf->{krbPrincipalAttribute};
-    my $login =
-      ( defined $attr && length $attr && defined $req->{sessionInfo}->{$attr} )
-      ? $req->{sessionInfo}->{$attr}
-      : $req->{user};
+    # Resolve the login used to derive the principal. getUser has run, so the
+    # resolved directory entry is in $req->data->{ldapentry} and $req->{user}
+    # holds the typed login.
+    #
+    # When krbPrincipalAttribute is configured, take the principal name from
+    # the RESOLVED entry (or from what the UserDB already wrote to sessionInfo),
+    # never from the typed login, and skip provisioning if it cannot be
+    # resolved. Deriving the principal from the typed login lets a user of
+    # another password backend, or of an alternate login attribute, re-key
+    # another person's principal before the portal even decides to grant the
+    # session (GHSA-rjgx). Without the attribute, the principal is the login,
+    # as before.
+    my $attr  = $self->conf->{krbPrincipalAttribute};
+    my $login = $req->{user};
+    if ( defined $attr && length $attr ) {
+        my $entry = $req->data->{ldapentry};
+        $login =
+            ( $entry && $entry->can('get_value') )
+          ? $entry->get_value($attr)
+          : $req->{sessionInfo}->{$attr};
+        unless ( defined $login && length $login ) {
+            $self->logger->debug( "KrbProvisioning: krbPrincipalAttribute "
+                  . "'$attr' not resolved from the user entry; "
+                  . "skipping provisioning" );
+            return PE_OK;
+        }
+    }
 
     # Cleartext password. Absent on cookie SSO / federation (SAML, OIDC,
     # SPNEGO) -> nothing to provision, silent no-op.
