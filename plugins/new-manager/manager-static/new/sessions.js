@@ -24183,46 +24183,46 @@
 	        // First level: group by first letter
 	        function (t) { return "groupBy=substr(".concat(t, ",1)"); },
 	        // Second level (if no overScheme): usernames
-	        function (t, v) { return "".concat(t, "=").concat(v, "*&groupBy=").concat(t); },
-	        function (t, v) { return "".concat(t, "=").concat(v); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=").concat(t); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A")); },
 	    ],
 	    ipAddr: [
 	        function (t) { return "groupBy=net(".concat(t, ",16,1)"); },
 	        function (t, v) {
 	            if (!v.match(/:/))
 	                v = v + ".";
-	            return "".concat(t, "=").concat(v, "*&groupBy=net(").concat(t, ",32,2)");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=net(").concat(t, ",32,2)");
 	        },
 	        function (t, v) {
 	            if (!v.match(/:/))
 	                v = v + ".";
-	            return "".concat(t, "=").concat(v, "*&groupBy=net(").concat(t, ",48,3)");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=net(").concat(t, ",48,3)");
 	        },
 	        function (t, v) {
 	            if (!v.match(/:/))
 	                v = v + ".";
-	            return "".concat(t, "=").concat(v, "*&groupBy=net(").concat(t, ",128,4)");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=net(").concat(t, ",128,4)");
 	        },
-	        function (t, v) { return "".concat(t, "=").concat(v, "&groupBy=_whatToTrace"); },
-	        function (t, v, q) { return (q || "").replace(/&groupBy.*$/, "") + "&_whatToTrace=".concat(v); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "&groupBy=_whatToTrace"); },
+	        function (t, v, q) { return (q || "").replace(/&groupBy.*$/, "") + "&_whatToTrace=".concat(encodeURIComponent(v).replace(/\*/g,"%2A")); },
 	    ],
 	    _startTime: [
 	        function (t) { return "groupBy=substr(".concat(t, ",8)"); },
-	        function (t, v) { return "".concat(t, "=").concat(v, "*&groupBy=substr(").concat(t, ",10)"); },
-	        function (t, v) { return "".concat(t, "=").concat(v, "*&groupBy=substr(").concat(t, ",11)"); },
-	        function (t, v) { return "".concat(t, "=").concat(v, "*&groupBy=substr(").concat(t, ",12)"); },
-	        function (t, v) { return "".concat(t, "=").concat(v, "*&groupBy=_whatToTrace"); },
-	        function (t, v, q) { return (q || "").replace(/&groupBy.*$/, "") + "&_whatToTrace=".concat(v); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=substr(").concat(t, ",10)"); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=substr(").concat(t, ",11)"); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=substr(").concat(t, ",12)"); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=_whatToTrace"); },
+	        function (t, v, q) { return (q || "").replace(/&groupBy.*$/, "") + "&_whatToTrace=".concat(encodeURIComponent(v).replace(/\*/g,"%2A")); },
 	    ],
 	    doubleIp: [
 	        function (t) { return t; },
-	        function (t, v) { return "_whatToTrace=".concat(v, "&groupBy=ipAddr"); },
-	        function (t, v, q) { return (q || "").replace(/&groupBy.*$/, "") + "&ipAddr=".concat(v); },
+	        function (t, v) { return "_whatToTrace=".concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "&groupBy=ipAddr"); },
+	        function (t, v, q) { return (q || "").replace(/&groupBy.*$/, "") + "&ipAddr=".concat(encodeURIComponent(v).replace(/\*/g,"%2A")); },
 	    ],
 	    _session_uid: [
 	        function (t) { return "groupBy=substr(".concat(t, ",1)"); },
-	        function (t, v) { return "".concat(t, "=").concat(v, "*&groupBy=").concat(t); },
-	        function (t, v) { return "".concat(t, "=").concat(v); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=").concat(t); },
+	        function (t, v) { return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A")); },
 	    ],
 	};
 	// When a node has more than MAX children and an overScheme is defined for its
@@ -24234,26 +24234,26 @@
 	        if (v.length >= level + over)
 	            return null;
 	        if (level === 1 && v.length > over) {
-	            return "".concat(t, "=").concat(v, "*&groupBy=substr(").concat(t, ",").concat(level + over + 1, ")");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=substr(").concat(t, ",").concat(level + over + 1, ")");
 	        }
 	        return null;
 	    },
 	    // Note: IPv4 only
 	    ipAddr: function (t, v, level, over) {
 	        if (level > 0 && level < 4 && !v.match(/^\d+\.\d/) && over < 2) {
-	            return "".concat(t, "=").concat(v, "*&groupBy=net(").concat(t, ",").concat(16 * level + 4 * (over + 1), ",").concat(1 + level + over, ")");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=net(").concat(t, ",").concat(16 * level + 4 * (over + 1), ",").concat(1 + level + over, ")");
 	        }
 	        return null;
 	    },
 	    _startTime: function (t, v, level, over) {
 	        if (level > 3) {
-	            return "".concat(t, "=").concat(v, "*&groupBy=substr(").concat(t, ",").concat(10 + level + over, ")");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=substr(").concat(t, ",").concat(10 + level + over, ")");
 	        }
 	        return null;
 	    },
 	    _session_uid: function (t, v, level, over) {
 	        if (level === 1 && v.length > over) {
-	            return "".concat(t, "=").concat(v, "*&groupBy=substr(").concat(t, ",").concat(level + over + 1, ")");
+	            return "".concat(t, "=").concat(encodeURIComponent(v).replace(/\*/g,"%2A"), "*&groupBy=substr(").concat(t, ",").concat(level + over + 1, ")");
 	        }
 	        return null;
 	    },
