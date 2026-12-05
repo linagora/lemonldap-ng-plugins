@@ -171,10 +171,21 @@ sub make_store {
     for my $p ( @{ $args{plugins} || [] } ) {
         my $archive = "llng-plugin-$p->{name}-$p->{version}.tar.gz";
         my $tar     = Archive::Tar->new;
-        $tar->add_data( "$p->{name}/plugin.json",
-            encode_json( { name => $p->{name}, version => $p->{version} } ) );
+
+        # The archive's own plugin.json: defaults to matching the index entry,
+        # but a test may override it (meta =>) to simulate a mismatch.
+        my $meta = $p->{meta}
+          || { name => $p->{name}, version => $p->{version} };
+        $tar->add_data( "$p->{name}/plugin.json", encode_json($meta) );
         $tar->add_data( "$p->{name}/autoload/$p->{name}.json",
             encode_json( { condition => 1, module => "::Plugins::Test" } ) );
+
+        # Extra files added to the archive before signing, so the signature
+        # still verifies (files => { "relpath" => content }).
+        if ( $p->{files} ) {
+            $tar->add_data( "$p->{name}/$_", $p->{files}{$_} )
+              for sort keys %{ $p->{files} };
+        }
         $tar->write( "$dir/$archive", COMPRESS_GZIP ) or die $tar->error;
         my %entry = (
             name    => $p->{name},

@@ -478,9 +478,39 @@ sub _installOne {
       $installer->extractAndValidate($archive_file);
     die "Error: $meta\n" unless $ext_ok;
 
+    # 7b. Bind the archive to what was requested. The index is unsigned, so
+    # whoever controls a store's hosting can point an entry at an old, still
+    # validly signed archive of another plugin or version. Only each archive
+    # carries a signature, so refuse unless the archive's own plugin.json names
+    # the requested plugin and the version the index advertised (GHSA-xgmj).
+    unless ( defined $meta->{name} && $meta->{name} eq $name ) {
+        die "Error: the archive declares plugin '"
+          . ( $meta->{name} // '(none)' )
+          . "' but '$name' was requested; refusing to install.\n";
+    }
+    unless ( defined $meta->{version}
+        && $meta->{version} eq $plugin->{version} )
+    {
+        die "Error: the archive is version '"
+          . ( $meta->{version} // '(none)' )
+          . "' but the index advertised '$plugin->{version}'; "
+          . "refusing to install.\n";
+    }
+
     # 8. Check if already installed (upgrade)
     my $existing = $state->get($name);
     if ($existing) {
+
+        # Refuse a rollback to an older version (replaying an old signed
+        # archive to reintroduce a fixed vulnerability), unless forced.
+        if (   !$opts->{force}
+            && defined $existing->{version}
+            && _versionCmp( $meta->{version}, $existing->{version} ) < 0 )
+        {
+            die "Error: refusing to install version $meta->{version} over the "
+              . "newer installed version $existing->{version} (rollback). "
+              . "Use --force to override.\n";
+        }
         print "  Upgrading from version $existing->{version}...\n";
         $installer->removeFiles( $existing->{files} );
         $state->remove($name);
@@ -1105,16 +1135,43 @@ sub _activateCustomPlugins {
     return ( 1, "Activated in customPlugins: $new_value" );
 }
 
+# Report whether a Perl dependency is present, WITHOUT loading it. This only
+# drives an advisory "missing dependency" warning, and the module name comes
+# from the (unsigned) store index; loading it with require would run its code
+# (BEGIN blocks, import) as part of a dependency *check* (GHSA-wqq5). Resolve
+# the module to a file in @INC instead; the version, when required, is read
+# from the file without executing it, falling back to "present" if unreadable.
 sub _checkPerlModule {
     my ( $module, $min_version ) = @_;
     return 0 unless $module =~ /^\w+(?:::\w+)*$/;
-    eval "require $module";    ## no critic (BuiltinFunctions::ProhibitStringyEval)
-    return 0 if $@;
+
+    ( my $rel = $module ) =~ s{::}{/}g;
+    $rel .= '.pm';
+    my ($file) = grep { -f } map { "$_/$rel" } grep { !ref } @INC;
+    return 0 unless $file;
+
     if ( $min_version && $min_version ne '0' ) {
-        eval { $module->VERSION($min_version) };
-        return 0 if $@;
+        my $have = _readModuleVersion($file);
+        return 0 if defined $have && _versionCmp( $have, $min_version ) < 0;
     }
     return 1;
+}
+
+# Best-effort, non-executing read of a module's $VERSION. Returns undef when it
+# cannot be determined (the caller then treats the module as present).
+sub _readModuleVersion {
+    my ($file) = @_;
+    open my $fh, '<', $file or return undef;
+    while ( my $line = <$fh> ) {
+        next if $line =~ /^\s*#/;
+        if ( $line =~ /\$VERSION\s*=\s*["']?v?([0-9][0-9_.]*)/ ) {
+            close $fh;
+            ( my $v = $1 ) =~ tr/_//d;
+            return $v;
+        }
+    }
+    close $fh;
+    return undef;
 }
 
 # Safe capture of command output (avoids shell interpolation)
