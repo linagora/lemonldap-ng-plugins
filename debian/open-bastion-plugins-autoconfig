@@ -544,10 +544,10 @@ sub ensure_pam_access {
     for my $k (sort keys %defaults) {
         set_if_missing($conf, $k, $defaults{$k}, $k);
     }
-    # The RP PamAccess actually uses: an existing pamAccessRp wins over
-    # --rp-name, and the allowlist below must name that one.
-    my $rp = _trim($conf->{pamAccessRp});
-    $rp = $opt{'rp-name'} unless defined $rp && length $rp;
+    # The RP PamAccess actually uses (single source of truth, see
+    # effective_rp): an existing pamAccessRp wins over --rp-name, and the
+    # allowlist below must name that one.
+    my $rp = effective_rp($conf);
 
     # SSH: default-deny, admin fills per-group rules later.
     # Sudo: intentionally not initialised. In an open-bastion deployment
