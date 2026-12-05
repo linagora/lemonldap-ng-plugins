@@ -420,6 +420,21 @@ sub addRSToIntrospection {
 sub evaluateRSScopes {
     my ( $self, $req, $scopeList, $rp, $userinfo ) = @_;
 
+    # client_credentials resolves its scope through getScope() — i.e. this
+    # oidcResolveScope hook — before the client session exists, and before
+    # oidcGotClientCredentialsGrant runs handleClientCredentials, which
+    # re-runs this evaluation with the built $infos passed as $userinfo.
+    # Gating the RS scopes at the getScope() pass would judge rules that
+    # read client attributes ($_clientId, …) against the empty
+    # $req->sessionInfo, wrongly deny them and strip the scope; the grant
+    # would then fail with invalid_scope before $infos is ever seen. Defer
+    # to handleClientCredentials, which supplies $userinfo.
+    if ( !$userinfo
+        and ( $req->param('grant_type') // '' ) eq 'client_credentials' )
+    {
+        return PE_OK;
+    }
+
     # RSes to gate for this request: those named in `resource` (captured into
     # rs_audiences) plus every RI-enabled RS whose identifier the token will
     # carry anyway through the client's own audience list (client_id +

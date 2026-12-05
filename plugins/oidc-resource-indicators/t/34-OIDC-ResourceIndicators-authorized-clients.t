@@ -63,7 +63,7 @@ my $op = LLNG::Manager::Test->new( {
             oidcServiceAllowHybridFlow   => 1,
             oidcRPMetaDataExportedVars   => {
                 map { $_ => { name => 'cn' } }
-                  qw(listed unlisted api m2m closed selfrs attrrs selfgate),
+                  qw(listed unlisted api m2m closed selfrs attrrs selfgate ccgate),
                 keys %FLOW
             },
             oidcRPMetaDataOptions => {
@@ -117,6 +117,23 @@ my $op = LLNG::Manager::Test->new( {
                       '{"self:read":"Self read"}',
                     oidcRPMetaDataOptionsRIScopeRules =>
                       '{"self:read":"$uid eq \"french\""}',
+                ),
+
+                # An RI client used for client_credentials whose RS scope
+                # rule reads a client attribute ($_clientId). The scope is
+                # resolved by getScope() (the oidcResolveScope hook) before
+                # the client session exists, so the rule can only be
+                # evaluated later, against the built client session. The
+                # cc:deny scope, gated by a rule that never matches, proves
+                # the rule really runs and is not simply skipped.
+                ccgate => client(
+                    'ccgate',
+                    oidcRPMetaDataOptionsEnableRI => 1,
+                    oidcRPMetaDataOptionsRIScopes =>
+                      '{"cc:read":"Machine read","cc:deny":"Never"}',
+                    oidcRPMetaDataOptionsRIScopeRules =>
+                        '{"cc:read":"$_clientId eq \"ccgate\"",'
+                      . '"cc:deny":"$_clientId eq \"nobody\""}',
                 ),
 
                 # One per flow, through $_oidc_grant_type
@@ -363,6 +380,29 @@ subtest 'client_credentials: unlisted client does not get the audience' =>
     ok( $t->{access_token}, 'token still issued' );
     ok( !has_aud( $t->{access_token}, $API ), 'RS not in aud' );
   };
+
+# GHSA-f9fr (client_credentials path): the RS scope rule reads a client
+# attribute ($_clientId). client_credentials resolves the scope through
+# getScope() before the client session exists and before this plugin's
+# handleClientCredentials runs. Gating the RS scope at the getScope() pass
+# judged the rule against the empty request session, wrongly denied it and
+# left no granted scope, so the whole grant failed with invalid_scope.
+# The rule must instead be evaluated against the built client session.
+subtest 'client_credentials: RS scope gated against the client session' => sub {
+    my $t = expectJSON(
+        token_request(
+            'ccgate',
+            {
+                grant_type => 'client_credentials',
+                scope      => 'cc:read cc:deny'
+            },
+        )
+    );
+    ok( $t->{access_token}, 'token issued (not invalid_scope)' );
+    my %s = scopes( 'ccgate', $t->{access_token} );
+    ok( $s{'cc:read'},  'RS scope granted by the client-attribute rule' );
+    ok( !$s{'cc:deny'}, 'RS scope denied by its rule is still stripped' );
+};
 
 subtest 'refresh keeps an authorized audience' => sub {
     my $t = grant( 'french', 'listed', 'openid offline_access', $API );
