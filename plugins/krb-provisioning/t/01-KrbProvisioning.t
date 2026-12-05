@@ -192,5 +192,69 @@ count(2);
     count(3);
 }
 
+# ===========================================================================
+# 6. provision() with krbPrincipalAttribute: the principal is taken from the
+#    resolved directory entry, never the typed login (GHSA-rjgx)
+# ===========================================================================
+
+# Minimal stand-in for a Net::LDAP::Entry (provision() calls get_value)
+{
+    package MockEntry;
+    sub new       { my ( $c, %v ) = @_; bless {%v}, $c }
+    sub get_value { return $_[0]->{ $_[1] } }
+}
+
+{
+    local $plugin->conf->{krbPrincipalAttribute} = 'krbName';
+
+    # The entry the UserDB resolved wins over the typed login, so a caller who
+    # typed another identity (alternate login attribute, or a second backend)
+    # cannot re-key the typed login's principal.
+    @CALLS = ();
+    my $req_attr = bless {
+        user        => 'attacker',
+        sessionInfo => {},
+        _data       => {
+            password  => 's3cret',
+            ldapentry => MockEntry->new( krbName => 'realowner' ),
+        },
+      },
+      'FakeReq';
+    is( $plugin->provision($req_attr), PE_OK, 'provision PE_OK with attribute' );
+    is( scalar @CALLS, 1, 'one call' );
+    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
+        'principal taken from the resolved entry, not the typed login' );
+    count(3);
+
+    # The attribute the backend already wrote to sessionInfo is honoured too
+    @CALLS = ();
+    my $req_sess = bless {
+        user        => 'attacker',
+        sessionInfo => { krbName => 'realowner' },
+        _data       => { password => 's3cret' },
+      },
+      'FakeReq';
+    $plugin->provision($req_sess);
+    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
+        'principal from the sessionInfo attribute when there is no entry' );
+    count(1);
+
+    # If the attribute cannot be resolved, provisioning is SKIPPED: it must not
+    # silently fall back to the typed login (that was the vulnerability).
+    @CALLS = ();
+    my $req_none = bless {
+        user        => 'attacker',
+        sessionInfo => {},
+        _data       => { password => 's3cret' },
+      },
+      'FakeReq';
+    is( $plugin->provision($req_none),
+        PE_OK, 'provision PE_OK when the attribute is unresolved' );
+    is( scalar @CALLS, 0,
+            'no provisioning and no fallback to the typed login when the '
+          . 'attribute is unresolved' );
+    count(2);
+}
+
 clean_sessions();
 done_testing();
