@@ -22,12 +22,16 @@ sub validateAudience {
     }
 
     # Matrix OpenID tokens are handed to widgets and integration managers, so
-    # without a client secret anyone holding one could exchange it
-    if ( $self->oidc->rpOptions->{ $target->{rp} }->{oidcRPMetaDataOptionsPublic} )
-    {
-        $self->logger->warn(
-            "Matrix token exchange refused: $target->{rp} is a public client");
-        return 0;
+    # without a client secret anyone holding one could exchange it. Neither the
+    # caller nor the target may be a public client: a public RP listed in a
+    # confidential RP's TokenXAuthorizedRP would otherwise exchange tokens with
+    # no secret (GHSA-x42c).
+    for my $r ( $rp, $target->{rp} ) {
+        if ( $self->oidc->rpOptions->{$r}->{oidcRPMetaDataOptionsPublic} ) {
+            $self->logger->warn(
+                "Matrix token exchange refused: $r is a public client");
+            return 0;
+        }
     }
 
     # Getting tokens for another RP needs that RP's consent, as in core
@@ -212,7 +216,38 @@ sub getUid {
             "Matrix server $serverName answered for foreign user $matrixSub");
         return 0;
     }
-    return $req->data->{matrixMailMapping} ? "$uid\@" . lc($domain) : $uid;
+
+    # The Matrix "sub" grammar accepted from a server (Common::Matrix) is far
+    # wider than a login: it still allows LDAP filter metacharacters such as
+    # "(", ")", "*", "|", "&" and "\". Restrict the localpart to the Matrix
+    # spec grammar, then match the resolved login against userControl, exactly
+    # as every core entry point does before a value reaches a UserDB filter.
+    # Without this, a server could smuggle an LDAP filter through its localpart
+    # and resolve to another directory user (GHSA-7pf3).
+    #
+    # The grammar is matched case-insensitively on purpose: the Matrix spec
+    # requires new localparts to be lowercase but still allows historical
+    # uppercase ones, and uppercase letters are no injection risk. userControl
+    # remains the authoritative gate.
+    unless ( $uid =~ m{\A[a-z0-9._=/+-]+\z}i ) {
+        $self->userLogger->error(
+            "Matrix server $serverName sent an invalid localpart: $matrixSub");
+        return 0;
+    }
+
+    # With the "mail" mapping the login is "localpart@domain", so userControl
+    # must permit "@" (the LLNG default, ^[\w\.\-@]+$, does). A deployment that
+    # has narrowed userControl to exclude "@" will reject mail-mapped exchanges:
+    # that is the intended defense-in-depth, on top of the localpart grammar.
+    my $login =
+      $req->data->{matrixMailMapping} ? "$uid\@" . lc($domain) : $uid;
+    my $control = $self->conf->{userControl};
+    if ( defined $control and length $control and $login !~ /$control/ ) {
+        $self->userLogger->error(
+            "Matrix user $login refused by userControl");
+        return 0;
+    }
+    return $login;
 }
 
 1;
