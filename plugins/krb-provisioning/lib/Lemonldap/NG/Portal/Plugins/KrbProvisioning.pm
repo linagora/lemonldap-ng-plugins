@@ -108,11 +108,7 @@ sub provision {
     my $attr  = $self->conf->{krbPrincipalAttribute};
     my $login = $req->{user};
     if ( defined $attr && length $attr ) {
-        my $entry = $req->data->{ldapentry};
-        $login =
-            ( $entry && $entry->can('get_value') )
-          ? $entry->get_value($attr)
-          : $req->{sessionInfo}->{$attr};
+        $login = $self->_principalAttr( $req, $attr );
         unless ( defined $login && length $login ) {
             $self->logger->debug( "KrbProvisioning: krbPrincipalAttribute "
                   . "'$attr' not resolved from the user entry; "
@@ -130,6 +126,22 @@ sub provision {
     return PE_OK;    # ALWAYS non-blocking
 }
 
+# Resolve the single scalar value of $attr for this request. Prefer the
+# resolved LDAP entry; fall back to what the UserDB wrote to sessionInfo when
+# the entry exists but did not fetch the attribute (it is not in
+# exportedVars/ldapExportedVars) or when there is no entry at all. A
+# multi-valued attribute (an arrayref in sessionInfo) is rejected rather than
+# stringified: a principal name is single-valued.
+sub _principalAttr {
+    my ( $self, $req, $attr ) = @_;
+    my $entry = $req->data->{ldapentry};
+    my $v;
+    $v = $entry->get_value($attr) if $entry && $entry->can('get_value');
+    $v = $req->{sessionInfo}->{$attr} unless defined $v && length $v;
+    return undef if ref $v;
+    return $v;
+}
+
 # passwordAfterChange hook: ($req, $user, $newPassword, $oldPassword)
 sub provisionAfterChange {
     my ( $self, $req, $user, $pwd ) = @_;
@@ -138,14 +150,21 @@ sub provisionAfterChange {
     # In the password tab the user is signed in: krbPrincipalAttribute comes
     # from the session. In the change forced after a reset, which happens
     # during authentication, it may come from what the UserDB has read so
-    # far; otherwise the login.
+    # far; otherwise the login. Unlike provision() this falls back to $user
+    # rather than failing closed: here the user is already authenticated as
+    # themselves (the password-tab login, or the reset flow's resolved
+    # sessionInfo->{_user}), so deriving the principal from $user re-keys
+    # their own principal, not a victim's — the GHSA-rjgx vector does not
+    # apply. A multi-valued attribute is still ignored rather than stringified.
     my $attr = $self->conf->{krbPrincipalAttribute};
     my $login = $user;
     if ( defined $attr && length $attr ) {
         my $userData = eval { $req->userData } || {};
         for my $info ( $userData, $req->{sessionInfo} || {} ) {
-            if ( defined $info->{$attr} && length $info->{$attr} ) {
-                $login = $info->{$attr};
+            my $v = $info->{$attr};
+            next if ref $v;
+            if ( defined $v && length $v ) {
+                $login = $v;
                 last;
             }
         }

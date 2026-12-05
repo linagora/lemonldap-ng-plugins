@@ -93,16 +93,22 @@ provisioning**:
 | `krbAdminServer`            | `kadmind` server as `host[:port]`                            | _(required)_ |
 | `krbServicePrincipal`       | Service principal used to authenticate to kadmind            | _(required)_ |
 | `krbKeytab`                 | Path to the service principal's keytab                       | _(required)_ |
-| `krbPrincipalAttribute`     | Session attribute holding the principal name (empty = login) | _(login)_    |
+| `krbPrincipalAttribute`     | Attribute holding the principal name, read from the resolved user entry (empty = login) | _(login)_    |
 | `krbPrincipalFormat`        | `sprintf` template applied to `(login, realm)`               | `%s@%s`      |
 | `krbDefaultPolicy`          | Kerberos policy applied to created principals (optional)     | _(empty)_    |
 | `krbConnectTimeout`         | Hard time budget (seconds) for the whole kadmind operation   | `5`          |
 
 The mapping is `principal = sprintf(krbPrincipalFormat, login, krbRealm)`,
-where `login` is `krbPrincipalAttribute` from the session, or the login
-(`REMOTE_USER`) when that parameter is empty. Logins that are empty or contain
-characters invalid in a principal component (whitespace, `@`, `/`, NUL) are
-ignored.
+where `login` is the value of `krbPrincipalAttribute`, read from the resolved
+user entry (and, if the entry did not fetch it, from the session the UserDB
+populated), or the login (`REMOTE_USER`) when that parameter is empty. The
+principal is **never** derived from the typed login when the attribute is
+configured but cannot be resolved — provisioning is skipped instead, so a
+user authenticating through another backend or an alternate login attribute
+cannot re-key someone else's principal. The attribute must therefore be part
+of the UserDB's fetched attributes (`exportedVars`/`ldapExportedVars` for an
+LDAP UserDB). Values that are empty or contain characters invalid in a
+principal component (whitespace, `@`, `/`, NUL) are ignored.
 
 > **Note:** do not enable `storePassword` for this plugin. The password is only
 > needed transiently, in memory, for the duration of the kadmin call.
@@ -124,9 +130,13 @@ SSO's OTP at `kinit` time — the password was genuinely validated against the
 directory, which is the guarantee that matters for setting the key.
 
 Because the principal is resolved this early, `krbPrincipalAttribute` must name
-an attribute already populated by the UserDB at `getUser` time. When empty (the
-default) or when the attribute is not yet available, the login (`REMOTE_USER`)
-is used.
+an attribute already populated by the UserDB at `getUser` time (part of
+`exportedVars`/`ldapExportedVars`). When empty (the default) the login
+(`REMOTE_USER`) is used; when the attribute is configured but unresolved,
+provisioning is skipped rather than falling back to the login (GHSA-rjgx). A
+forced password change after a reset is the one exception: there the user is
+already authenticated as themselves, so the principal falls back to their own
+login if the attribute is not in the session.
 
 ## Acceptance criteria
 

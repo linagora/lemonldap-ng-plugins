@@ -239,6 +239,37 @@ count(2);
         'principal from the sessionInfo attribute when there is no entry' );
     count(1);
 
+    # The entry exists but did not fetch the attribute (not in exportedVars):
+    # fall back to what the UserDB wrote to sessionInfo, as documented.
+    @CALLS = ();
+    my $req_mixed = bless {
+        user        => 'attacker',
+        sessionInfo => { krbName => 'realowner' },
+        _data       => {
+            password  => 's3cret',
+            ldapentry => MockEntry->new( cn => 'realowner' ),    # no krbName
+        },
+      },
+      'FakeReq';
+    $plugin->provision($req_mixed);
+    is( scalar @CALLS, 1, 'entry lacking the attribute falls back to session' );
+    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
+        'principal from sessionInfo when the entry did not fetch the attribute' );
+    count(2);
+
+    # A multi-valued attribute (arrayref) is ignored rather than stringified
+    # into a garbage principal.
+    @CALLS = ();
+    my $req_ref = bless {
+        user        => 'attacker',
+        sessionInfo => { krbName => [ 'realowner', 'other' ] },
+        _data       => { password => 's3cret' },
+      },
+      'FakeReq';
+    is( $plugin->provision($req_ref), PE_OK, 'provision PE_OK on a ref value' );
+    is( scalar @CALLS, 0, 'a multi-valued attribute is not provisioned' );
+    count(2);
+
     # If the attribute cannot be resolved, provisioning is SKIPPED: it must not
     # silently fall back to the typed login (that was the vulnerability).
     @CALLS = ();
