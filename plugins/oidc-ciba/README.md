@@ -74,6 +74,14 @@ Callback bodies must be JSON objects: an array or string is refused with
 `400 invalid_request`, as is a non-string `auth_req_id`. Hint payloads
 (`login_hint_token`, `id_token_hint`) must also be JSON objects.
 
+The login resolved from a hint is matched against `userControl` before any
+UserDB lookup, exactly as the core does for an interactive login: a value the
+pattern rejects never reaches the backend filter. For this to be safe
+`userControl` **must stay anchored** (the default `^[\w\.\-@]+$` is): an
+unanchored custom pattern such as `[\w.@-]+` matches any substring and would
+let a crafted `login_hint` carrying filter metacharacters through, re-opening
+the injection path this check closes (GHSA-gjp9).
+
 Only the exact `openid` token satisfies the required scope: `-openid` and
 `my-openid` do not. A callback `auth_time` is kept only when it is a
 non-negative integer that is not in the future; anything else falls back to
