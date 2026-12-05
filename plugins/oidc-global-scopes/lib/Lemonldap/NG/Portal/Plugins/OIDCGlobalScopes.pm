@@ -156,23 +156,36 @@ sub addGlobalScopeClaims {
             # Skip if the claim was already set (by core or per-RP config)
             next if exists $userinfo_response->{$claim};
 
-            # Fallback: if the RP hasn't declared the claim in its
-            # Exported Attributes, lazily inject a mapping so
-            # _addAttributeToResponse (and the whole _formatValue /
-            # COMPLEX_CLAIM / rpMacros pipeline) works normally.
-            # Lookup order: per-RP declaration > global mapping > identity.
-            my $rpAttrs = $self->oidc->rpAttributes->{$rp} ||= {};
-            unless ( defined $rpAttrs->{$claim} && length $rpAttrs->{$claim} )
+            my $rpAttrs = $self->oidc->rpAttributes->{$rp};
+            if (   defined $rpAttrs
+                && defined $rpAttrs->{$claim}
+                && length $rpAttrs->{$claim} )
             {
-                my $mapping = $self->globalClaimMapping->{$claim} // $claim;
-                $rpAttrs->{$claim} = $mapping;
-                $self->logger->debug(
-                    "OIDCGlobalScopes: injected fallback mapping "
-                      . "$claim => $mapping for RP $rp" );
+                # The RP already exports this claim: let the core format it.
+                $self->oidc->_addAttributeToResponse( $req, $data,
+                    $userinfo_response, $rp, $claim );
             }
-
-            $self->oidc->_addAttributeToResponse( $req, $data,
-                $userinfo_response, $rp, $claim );
+            else {
+                # The RP does not export this claim. To reuse the core's
+                # _formatValue / COMPLEX_CLAIM / rpMacros pipeline we must put
+                # the mapping in rpAttributes->{$rp}, but that map is built at
+                # config load and lives for the whole worker: writing into it
+                # permanently makes the core release the claim to that RP on
+                # every later request and every user, including those a per-RP
+                # scope rule refuses (GHSA-pj8g). Inject it only for the
+                # duration of this one call.
+                # Lookup order: global mapping > identity.
+                my $mapping = $self->globalClaimMapping->{$claim} // $claim;
+                $rpAttrs = $self->oidc->rpAttributes->{$rp} ||= {};
+                {
+                    local $rpAttrs->{$claim} = $mapping;
+                    $self->logger->debug(
+                        "OIDCGlobalScopes: per-request fallback mapping "
+                          . "$claim => $mapping for RP $rp" );
+                    $self->oidc->_addAttributeToResponse( $req, $data,
+                        $userinfo_response, $rp, $claim );
+                }
+            }
         }
     }
 
