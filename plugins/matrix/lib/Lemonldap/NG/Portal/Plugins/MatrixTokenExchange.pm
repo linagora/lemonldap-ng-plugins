@@ -224,11 +224,21 @@ sub getUid {
     # as every core entry point does before a value reaches a UserDB filter.
     # Without this, a server could smuggle an LDAP filter through its localpart
     # and resolve to another directory user (GHSA-7pf3).
+    #
+    # The grammar is matched case-insensitively on purpose: the Matrix spec
+    # requires new localparts to be lowercase but still allows historical
+    # uppercase ones, and uppercase letters are no injection risk. userControl
+    # remains the authoritative gate.
     unless ( $uid =~ m{\A[a-z0-9._=/+-]+\z}i ) {
         $self->userLogger->error(
             "Matrix server $serverName sent an invalid localpart: $matrixSub");
         return 0;
     }
+
+    # With the "mail" mapping the login is "localpart@domain", so userControl
+    # must permit "@" (the LLNG default, ^[\w\.\-@]+$, does). A deployment that
+    # has narrowed userControl to exclude "@" will reject mail-mapped exchanges:
+    # that is the intended defense-in-depth, on top of the localpart grammar.
     my $login =
       $req->data->{matrixMailMapping} ? "$uid\@" . lc($domain) : $uid;
     my $control = $self->conf->{userControl};
