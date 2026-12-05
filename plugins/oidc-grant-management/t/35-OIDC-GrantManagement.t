@@ -283,10 +283,14 @@ subtest "DELETE revokes the grant's refresh tokens (GHSA-4q83)" => sub {
     my $del = gm_delete( $op, "rpid", $gid );
     is( $del->[0], 204, "DELETE grant returns 204" );
 
-    # The (rotated) refresh token must no longer be honoured.
+    # The (rotated) refresh token must no longer be honoured, and it must be
+    # refused like an unknown refresh token: invalid_grant (RFC 6749 §5.2),
+    # not a generic error, so clients can key their re-auth logic on it.
     my $after = _refresh( $op, "rpid", $rt2 );
-    isnt( $after->[0], 200,
+    is( $after->[0], 400,
         "refresh_token refused once the grant has been revoked" );
+    is( from_json( $after->[2]->[0] )->{error}, "invalid_grant",
+        "... with error=invalid_grant" );
 };
 
 subtest "Refresh session created before the materialized flag keeps it" => sub {

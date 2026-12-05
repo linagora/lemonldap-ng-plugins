@@ -359,13 +359,26 @@ sub restoreOnTokenEndpoint {
             # must stop working: FAPI Grant Management requires revoking a
             # grant to revoke the refresh tokens issued for it (GHSA-4q83).
             # Refuse the request and drop the now-orphaned refresh session so a
-            # rotated token cannot continue the chain.
+            # rotated token cannot continue the chain. Tokens issued before the
+            # grant context existed carry no grant_id: they have no grant to
+            # revoke and stay valid.
             if ( $ctx->{grant_id} && !$self->_loadGrant( $ctx->{grant_id} ) ) {
                 $self->logger->warn(
                         "OIDCGrantManagement: refusing refresh_token bound to "
                       . "revoked grant `$ctx->{grant_id}`" );
                 eval { $rs->remove };
-                return PE_ERROR;
+                $self->logger->warn(
+                        "OIDCGrantManagement: could not remove the orphaned "
+                      . "refresh session: $@" )
+                  if $@;
+
+                # A refresh token whose grant was revoked must behave like an
+                # unknown refresh token, i.e. invalid_grant (RFC 6749 §5.2),
+                # not a generic error, since clients key their re-auth logic
+                # on the error code.
+                $req->response(
+                    $self->oidc->sendOIDCError( $req, 'invalid_grant', 400 ) );
+                return PE_SENDRESPONSE;
             }
             $ctx->{materialized} = 1;
             $req->data->{ &DATA_KEY } = $ctx;
