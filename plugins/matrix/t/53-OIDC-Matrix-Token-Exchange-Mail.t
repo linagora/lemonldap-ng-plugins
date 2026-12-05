@@ -34,10 +34,19 @@ $Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{bob} = {
     mail => 'bob@m.org',
 };
 
+# A server-controlled localpart with LDAP-filter / userControl-breaking
+# characters would resolve to this account before the fix (GHSA-7pf3)
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'evil*user@atk.org'} = {
+    uid  => 'evil*user@atk.org',
+    cn   => 'Injected',
+    mail => 'evil*user@atk.org',
+};
+
 # Each e<n>.org delegates to an internal target
 my %delegation = (
     'm.org'    => 'host.m.org:678',
     'evil.org' => 'host.evil.org:678',
+    'atk.org'  => 'host.atk.org:678',
     'e1.org'   => '10.0.0.5:8080',
     'e2.org'   => 'internal.e2.org:443',
     'e3.org'   => 'cgnat.e3.org:443',
@@ -45,7 +54,8 @@ my %delegation = (
     'int.org'  => 'host.int.org:8080',
 );
 my %dns = (
-    ( map { $_ => '198.51.100.1' } qw(m.org host.m.org evil.org host.evil.org) ),
+    ( map { $_ => '198.51.100.1' }
+          qw(m.org host.m.org evil.org host.evil.org atk.org host.atk.org) ),
     ( map { $_ => '198.51.100.2' } qw(e1.org e2.org e3.org e5.org int.org) ),
     'internal.e2.org' => '10.0.0.5',
     'host.int.org'    => '10.0.0.5',
@@ -66,6 +76,9 @@ my $app = sub {
             'host.evil.org' => {
                 'access_token=alice' => '@alice:m.org',
                 'access_token=bob'   => '@bob:evil.org',
+            },
+            'host.atk.org' => {
+                'access_token=inj' => '@evil*user:atk.org',
             },
         );
         if ( my $sub = $subs{$name}->{ $req->query_string } ) {
@@ -305,6 +318,16 @@ $res = exchange(
     $op, 'localrp',
     subject_token  => 'alice',
     subject_issuer => 'm.org',
+);
+expectReject( $res, 400 );
+
+# A Matrix server cannot smuggle LDAP-filter metacharacters through the
+# localpart: the resolved login "evil*user@atk.org" would match a directory
+# entry, but it must be refused by userControl before any lookup (GHSA-7pf3)
+$res = exchange(
+    $op, 'mailrp',
+    subject_token  => 'inj',
+    subject_issuer => 'atk.org',
 );
 expectReject( $res, 400 );
 

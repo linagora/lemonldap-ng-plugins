@@ -120,6 +120,17 @@ my $op = LLNG::Manager::Test->new( {
                     oidcRPMetaDataOptionsRedirectUris    => 'http://test/',
                     oidcRPMetaDataOptionsTokenXAuthorizedMatrix => 'm.org',
                 },
+                # A confidential RP that lists the public client as a caller
+                rp4 => {
+                    oidcRPMetaDataOptionsClientID     => "rpid4",
+                    oidcRPMetaDataOptionsClientSecret => "rpid4",
+                    oidcRPMetaDataOptionsAllowOffline => 1,
+                    oidcRPMetaDataOptionsIDTokenSignAlg  => "HS512",
+                    oidcRPMetaDataOptionsBypassConsent   => 1,
+                    oidcRPMetaDataOptionsRedirectUris    => 'http://test/',
+                    oidcRPMetaDataOptionsTokenXAuthorizedMatrix => 'm.org',
+                    oidcRPMetaDataOptionsTokenXAuthorizedRP     => 'pub',
+                },
             },
             oidcServicePrivateKeySig => oidc_key_op_private_sig,
             oidcServicePublicKeySig  => oidc_cert_op_public_sig,
@@ -229,6 +240,18 @@ $res = exchange(
     client         => 'pubid',
     subject_token  => 'good',
     subject_issuer => 'm.org',
+);
+expectReject( $res, 400 );
+
+# A public RP is never a caller either, even when a confidential RP lists it
+# in TokenXAuthorizedRP: it would exchange Matrix tokens with no secret
+# (GHSA-x42c)
+$res = exchange(
+    $op,
+    client         => 'pubid',
+    subject_token  => 'good',
+    subject_issuer => 'm.org',
+    audience       => 'rpid4',
 );
 expectReject( $res, 400 );
 
