@@ -123,31 +123,82 @@ sub extractAndValidate {
         }
     }
 
-    # Validate Perl modules are in Lemonldap/NG/ namespace
-    if ( -d "$plugin_dir/lib" ) {
-        my @bad_files;
-        File::Find::find( {
-                wanted => sub {
-                    return unless /\.pm$/;
-                    my $rel = $File::Find::name;
-                    $rel =~ s|^\Q$plugin_dir/lib/\E||;
-                    unless ( $rel =~ m|^Lemonldap/NG/| ) {
-                        push @bad_files, $rel;
-                    }
-                },
-                no_chdir => 1,
+    # Strict whole-tree validation. A store archive that passed GPG/SHA
+    # verification is still only as trusted as the store it came from; enforce
+    # the documented install layout so that even a malicious or compromised
+    # store cannot (GHSA-wqq5):
+    #   - drop Perl code outside the Lemonldap::NG:: namespace or under a
+    #     non-".pm" extension (.pmc/.so/...) into @INC via lib/;
+    #   - ship a ".pm" in manager-overrides/, which rebuildManager would then
+    #     eval as root;
+    #   - smuggle a non-regular file, or files under an unexpected top-level
+    #     directory that maps to another install sink.
+    # Directories that only receive data (templates, static, translations) are
+    # still checked for regular-file-ness and a safe extension where they feed
+    # a loader.
+    my %DIR_RULES = (
+        lib                 => qr{\ALemonldap/NG/[\w-]+(?:/[\w-]+)*\.pm\z},
+        'manager-overrides' => qr{\A[\w-]+(?:/[\w-]+)*\.json\z},
+        autoload            => qr{\A[\w-]+(?:/[\w-]+)*\.json\z},
+        'portal-translations' => qr{\A[\w-]+(?:/[\w-]+)*\.json\z},
+    );
+    my %KNOWN_TOP = map { $_ => 1 } (
+        keys %DIR_RULES,
+        qw(portal-templates portal-static manager-static manager-templates),
+    );
+
+    my @offending;
+    File::Find::find( {
+            wanted => sub {
+                my $path = $File::Find::name;
+                ( my $rel = $path ) =~ s|^\Q$plugin_dir\E/?||;
+                return unless length $rel;    # the plugin root itself
+
+                # Every member must be a plain regular file or a directory:
+                # no symlink, device, fifo, etc.
+                if ( -l $path ) {
+                    push @offending, "$rel (symlink)";
+                    return;
+                }
+                stat $path;
+                return if -d _;
+                unless ( -f _ ) {
+                    push @offending, "$rel (not a regular file)";
+                    return;
+                }
+
+                # Top-level files: only the known metadata/docs
+                if ( $rel !~ m{/} ) {
+                    push @offending, $rel
+                      unless $rel =~ m{\A(?:plugin\.json|README(?:\.[\w.]+)?
+                            |LICEN[CS]E(?:\.[\w.]+)?|CHANGELOG(?:\.[\w.]+)?)\z}x;
+                    return;
+                }
+
+                my ($top) = split m{/}, $rel, 2;
+                unless ( $KNOWN_TOP{$top} ) {
+                    push @offending,
+                      "$rel (unexpected top-level directory '$top')";
+                    return;
+                }
+                if ( my $rule = $DIR_RULES{$top} ) {
+                    ( my $within = $rel ) =~ s|\A\Q$top\E/||;
+                    push @offending, $rel unless $within =~ $rule;
+                }
             },
-            "$plugin_dir/lib"
+            no_chdir => 1,
+        },
+        $plugin_dir
+    );
+    if (@offending) {
+        return (
+            0,
+            "Archive layout rejected: files outside the allowed install "
+              . "layout (Perl only as Lemonldap/NG/*.pm under lib/, JSON only "
+              . "under manager-overrides/, autoload/, portal-translations/): "
+              . join( ', ', @offending ),
+            undef
         );
-        if (@bad_files) {
-            return (
-                0,
-                "Perl modules must be in Lemonldap::NG:: namespace. "
-                  . "Invalid: "
-                  . join( ', ', @bad_files ),
-                undef
-            );
-        }
     }
 
     return ( 1, $meta, $plugin_dir );
