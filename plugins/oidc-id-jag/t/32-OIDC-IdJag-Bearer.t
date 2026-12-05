@@ -103,6 +103,16 @@ my $metadata = $op->_get('/.well-known/openid-configuration')->[2]->[0];
 ok( $jwks,     'Got our JWKS' );
 ok( $metadata, 'Got our metadata' );
 
+# A subject identifier carrying an LDAP-filter / userControl-breaking character
+# must be refused before any backend lookup; this account would otherwise
+# resolve (GHSA-gjp9).
+require Lemonldap::NG::Portal::UserDB::Demo;
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'d*who'} = {
+    uid  => 'd*who',
+    cn   => 'Star',
+    mail => 'star@op.com',
+};
+
 my $idpId = login( $op, "french" );
 my $code  = codeAuthorize(
     $op, $idpId,
@@ -310,6 +320,25 @@ subtest 'errors' => sub {
     );
     expectError( jwtBearer( $ras, 'rpid', assertion => $symmetric ),
         'invalid_grant', 'A symmetrically signed assertion' );
+
+    # Correctly signed by the trusted issuer, but the mapped subject carries a
+    # userControl-breaking character: it must be refused before any backend
+    # lookup, even though a matching directory entry exists (GHSA-gjp9).
+    my $badSub = encode_jwt(
+        payload => {
+            iss       => $ISSUER,
+            sub       => 'd*who',
+            aud       => $AUDIENCE,
+            client_id => 'rpid',
+            jti       => 'badsub-1',
+            exp       => time + 300,
+        },
+        alg           => 'RS256',
+        key           => \oidc_key_op_private_sig,
+        extra_headers => { typ => 'oauth-id-jag+jwt' },
+    );
+    expectError( jwtBearer( $ras, 'rpid', assertion => $badSub ),
+        'invalid_grant', 'A subject rejected by userControl' );
 
     # Addressed to another audience
     my $otherAud = expectJSON(
