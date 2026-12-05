@@ -256,6 +256,39 @@ subtest "offline_access: grant_id survives a refresh-token grant" => sub {
         "GET on the grant still returns 200 after refreshing" );
 };
 
+subtest "DELETE revokes the grant's refresh tokens (GHSA-4q83)" => sub {
+    my $code = codeAuthorize(
+        $op, $idpId,
+        {
+            response_type           => "code",
+            scope                   => "openid offline_access",
+            client_id               => "rpid",
+            state                   => "revoke-1",
+            redirect_uri            => "http://client.com/",
+            grant_management_action => "create",
+        }
+    );
+    my $tok =
+      expectJSON( codeGrant( $op, "rpid", $code, "http://client.com/" ) );
+    my $gid = $tok->{grant_id};
+    my $rt  = $tok->{refresh_token};
+    ok( $gid && $rt, "grant_id and offline refresh_token issued" );
+
+    # The refresh token works before revocation (and rotates).
+    my $ok_res = _refresh( $op, "rpid", $rt );
+    is( $ok_res->[0], 200, "refresh works before revocation" );
+    my $rt2 = expectJSON($ok_res)->{refresh_token} || $rt;
+
+    # Revoke the grant.
+    my $del = gm_delete( $op, "rpid", $gid );
+    is( $del->[0], 204, "DELETE grant returns 204" );
+
+    # The (rotated) refresh token must no longer be honoured.
+    my $after = _refresh( $op, "rpid", $rt2 );
+    isnt( $after->[0], 200,
+        "refresh_token refused once the grant has been revoked" );
+};
+
 subtest "Refresh session created before the materialized flag keeps it" => sub {
     # A refresh token issued before this version has no `materialized` key in
     # its grant context. restoreOnTokenEndpoint must mark it, or the access
