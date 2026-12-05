@@ -93,15 +93,29 @@ sub init {
 sub provision {
     my ( $self, $req ) = @_;
 
-    # Resolve the login used to derive the principal. At this stage (before
-    # setSessionInfo) $req->{user} holds the validated login; sessionInfo holds
-    # only what the UserDB populated during getUser. If krbPrincipalAttribute
-    # is set but not yet available, fall back to the login.
-    my $attr = $self->conf->{krbPrincipalAttribute};
-    my $login =
-      ( defined $attr && length $attr && defined $req->{sessionInfo}->{$attr} )
-      ? $req->{sessionInfo}->{$attr}
-      : $req->{user};
+    # Resolve the login used to derive the principal. getUser has run, so the
+    # resolved directory entry is in $req->data->{ldapentry} and $req->{user}
+    # holds the typed login.
+    #
+    # When krbPrincipalAttribute is configured, take the principal name from
+    # the RESOLVED entry (or from what the UserDB already wrote to sessionInfo),
+    # never from the typed login, and skip provisioning if it cannot be
+    # resolved. Deriving the principal from the typed login lets a user of
+    # another password backend, or of an alternate login attribute, re-key
+    # another person's principal before the portal even decides to grant the
+    # session (GHSA-rjgx). Without the attribute, the principal is the login,
+    # as before.
+    my $attr  = $self->conf->{krbPrincipalAttribute};
+    my $login = $req->{user};
+    if ( defined $attr && length $attr ) {
+        $login = $self->_principalAttr( $req, $attr );
+        unless ( defined $login && length $login ) {
+            $self->logger->debug( "KrbProvisioning: krbPrincipalAttribute "
+                  . "'$attr' not resolved from the user entry; "
+                  . "skipping provisioning" );
+            return PE_OK;
+        }
+    }
 
     # Cleartext password. Absent on cookie SSO / federation (SAML, OIDC,
     # SPNEGO) -> nothing to provision, silent no-op.
@@ -112,6 +126,22 @@ sub provision {
     return PE_OK;    # ALWAYS non-blocking
 }
 
+# Resolve the single scalar value of $attr for this request. Prefer the
+# resolved LDAP entry; fall back to what the UserDB wrote to sessionInfo when
+# the entry exists but did not fetch the attribute (it is not in
+# exportedVars/ldapExportedVars) or when there is no entry at all. A
+# multi-valued attribute (an arrayref in sessionInfo) is rejected rather than
+# stringified: a principal name is single-valued.
+sub _principalAttr {
+    my ( $self, $req, $attr ) = @_;
+    my $entry = $req->data->{ldapentry};
+    my $v;
+    $v = $entry->get_value($attr) if $entry && $entry->can('get_value');
+    $v = $req->{sessionInfo}->{$attr} unless defined $v && length $v;
+    return undef if ref $v;
+    return $v;
+}
+
 # passwordAfterChange hook: ($req, $user, $newPassword, $oldPassword)
 sub provisionAfterChange {
     my ( $self, $req, $user, $pwd ) = @_;
@@ -120,14 +150,21 @@ sub provisionAfterChange {
     # In the password tab the user is signed in: krbPrincipalAttribute comes
     # from the session. In the change forced after a reset, which happens
     # during authentication, it may come from what the UserDB has read so
-    # far; otherwise the login.
+    # far; otherwise the login. Unlike provision() this falls back to $user
+    # rather than failing closed: here the user is already authenticated as
+    # themselves (the password-tab login, or the reset flow's resolved
+    # sessionInfo->{_user}), so deriving the principal from $user re-keys
+    # their own principal, not a victim's — the GHSA-rjgx vector does not
+    # apply. A multi-valued attribute is still ignored rather than stringified.
     my $attr = $self->conf->{krbPrincipalAttribute};
     my $login = $user;
     if ( defined $attr && length $attr ) {
         my $userData = eval { $req->userData } || {};
         for my $info ( $userData, $req->{sessionInfo} || {} ) {
-            if ( defined $info->{$attr} && length $info->{$attr} ) {
-                $login = $info->{$attr};
+            my $v = $info->{$attr};
+            next if ref $v;
+            if ( defined $v && length $v ) {
+                $login = $v;
                 last;
             }
         }
