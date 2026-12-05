@@ -27893,12 +27893,12 @@
 	// scheme[level](value) -> query string
 	var scheme = [
 	    function () { return "groupBy=substr(uid,1)"; },
-	    function (v) { return "uid=".concat(v, "*&groupBy=uid"); },
-	    function (v) { return "uid=".concat(v); },
+	    function (v) { return "uid=".concat(encodeURIComponent(v), "*&groupBy=uid"); },
+	    function (v) { return "uid=".concat(encodeURIComponent(v)); },
 	];
 	var overScheme = function (v, level, over) {
 	    if (level === 1 && v.length > over) {
-	        return "uid=".concat(v, "*&groupBy=substr(uid,").concat(level + over + 1, ")");
+	        return "uid=".concat(encodeURIComponent(v), "*&groupBy=substr(uid,").concat(level + over + 1, ")");
 	    }
 	    return null;
 	};
