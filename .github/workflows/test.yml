@@ -17,16 +17,77 @@ jobs:
       has_tests: ${{ steps.find.outputs.has_tests }}
       container_matrix: ${{ steps.find.outputs.container_matrix }}
       has_container_tests: ${{ steps.find.outputs.has_container_tests }}
+      store: ${{ steps.find.outputs.store }}
+      autoconfig: ${{ steps.find.outputs.autoconfig }}
+      overrides: ${{ steps.find.outputs.overrides }}
     steps:
+      # Depth 2 so that, on a pull request, the merge commit and its first
+      # parent are both available to compute what the PR changes.
       - uses: actions/checkout@v5
         with:
           submodules: recursive
+          fetch-depth: 2
 
       - id: find
         name: Build matrix from plugin.json:llng_compat
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           REPO="$LLNG_REPO"
+
+          # Select what to run. Pushes (main, tags) run everything, and so
+          # does a pull request touching this workflow or the mcp tooling
+          # (bar its tests and docs): that decision does not depend on
+          # mcp/affected.js. Any other pull request only runs what its changes
+          # can affect.
+          RUN_ALL=false
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Event $EVENT_NAME: running everything"
+            RUN_ALL=true
+          elif ! git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
+            echo "::warning::HEAD is not a merge commit; running everything"
+            RUN_ALL=true
+          else
+            rc=0
+            git diff --quiet HEAD^1 HEAD -- .github/workflows/test.yml mcp \
+              ':(exclude)mcp/test' ':(exclude)mcp/*.md' || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "Workflow or mcp tooling changed (git diff status $rc): running everything"
+              RUN_ALL=true
+            fi
+          fi
+
+          if [ "$RUN_ALL" = "true" ]; then
+            {
+              echo "store=true"
+              echo "autoconfig=true"
+              echo "overrides=true"
+            } >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+            nchanged=$(tr -cd '\0' < "$RUNNER_TEMP/changed" | wc -c)
+            echo "Changed files: $nchanged"
+            SELECTION=$(node mcp/affected.js < "$RUNNER_TEMP/changed")
+            # An empty or malformed answer must fail the step, never select
+            # nothing silently.
+            printf '%s' "$SELECTION" | jq -e '
+              (.plugins | type == "array")
+              and (.store | type == "boolean")
+              and (.autoconfig | type == "boolean")
+              and (.overrides | type == "boolean")' >/dev/null \
+              || { echo "::error::mcp/affected.js returned an invalid selection: '$SELECTION'"; exit 1; }
+            echo "Selection: $SELECTION"
+            for flag in store autoconfig overrides; do
+              value=$(printf '%s' "$SELECTION" | jq -r --arg f "$flag" '.[$f]')
+              echo "$flag=$value" >> "$GITHUB_OUTPUT"
+            done
+            plugins=$(printf '%s' "$SELECTION" | jq -r '.plugins[]')
+            echo "Selected plugins:"
+            echo "${plugins:-  (none)}"
+            declare -A SELECTED=()
+            for n in $plugins; do SELECTED[$n]=1; done
+          fi
 
           # Name of the branch a plain clone lands on. Upstream used to
           # develop in `v2.0`; that branch is gone and HEAD now points to
@@ -57,6 +118,9 @@ jobs:
           for d in plugins/*/ open-bastion/llng/plugins/*/; do
             [ -d "$d/t" ] || continue
             name=$(basename "$d")
+            if [ "$RUN_ALL" != "true" ] && [ -z "${SELECTED[$name]+x}" ]; then
+              continue
+            fi
             compat=$(jq -r '.llng_compat // ""' "$d/plugin.json")
             # Optional: run this plugin's tests inside a container image (e.g.
             # a Debian image carrying a dependency Ubuntu runners lack).
@@ -148,6 +212,8 @@ jobs:
   # open-bastion-plugins-autoconfig (debian/) against a File configuration
   # backend. Only LLNG's common library is needed, straight from a release tag.
   autoconfig:
+    needs: discover
+    if: needs.discover.outputs.autoconfig == 'true'
     runs-on: ubuntu-latest
     name: open-bastion-plugins-autoconfig
     steps:
@@ -175,6 +241,8 @@ jobs:
   # The store client (linagora-lemonldap-ng-store) is tested without an LLNG
   # checkout: throw-away GPG keys and file:// stores.
   store-tests:
+    needs: discover
+    if: needs.discover.outputs.store == 'true'
     runs-on: ubuntu-latest
     name: store client tests
     steps:
@@ -424,7 +492,7 @@ jobs:
   # pass that rejects hash-of-X containers declared as ctree leaves.
   validate-overrides:
     needs: discover
-    if: needs.discover.outputs.has_tests == 'true'
+    if: needs.discover.outputs.overrides == 'true'
     runs-on: ubuntu-latest
     name: validate manager-overrides
     steps:
