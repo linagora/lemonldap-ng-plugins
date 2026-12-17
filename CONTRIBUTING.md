@@ -309,6 +309,9 @@ default-branch jobs are `continue-on-error`: they are an early-warning
 signal, and only the released-tag jobs gate a merge. Their failures are
 still visible in the run summary — check them before blaming your patch.
 
+If `discover` cannot read the upstream refs (after 5 attempts), it fails
+rather than guessing which tags exist.
+
 #### What a pull request runs
 
 A push to `main` or a `v*` tag always runs everything (tags feed the
@@ -347,7 +350,14 @@ cd mcp && npm install --no-audit --no-fund
 Exit code from `prove` propagates all the way up, so a failing test
 fails the job.
 
-By default jobs run directly on the `ubuntu-latest` runner. A plugin
+Jobs run on GitHub-hosted runners (`ubuntu-latest`), unless the
+`CI_RUNNER` repository variable holds the label of self-hosted runners.
+`v*` tags and pull requests from forks stay on GitHub-hosted runners.
+For forks this is only a default, since a pull request can edit
+`runs-on`: maintainers must check the changes under `.github/workflows/`
+before approving a run from an external contributor.
+
+By default jobs run directly on the runner. A plugin
 that needs a dependency the Ubuntu runner lacks can set
 `plugin.json:ci_container` to a container image (e.g. `"debian:trixie"`);
 its matrix is then routed to a separate job that runs the same steps

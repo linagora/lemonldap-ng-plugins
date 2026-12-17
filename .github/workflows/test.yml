@@ -9,9 +9,15 @@ on:
 env:
   LLNG_REPO: https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng.git
 
+# CI_RUNNER, set while self-hosted runners are up, routes the jobs to them.
+# Tags stay on GitHub-hosted runners, as they produce the release evidence.
+# So do pull requests from forks, but this is no security boundary: a pull
+# request can edit `runs-on`. What protects the machine (a job is root
+# there) is the approval required for external contributors: check
+# .github/workflows/ before approving a run.
 jobs:
   discover:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       has_tests: ${{ steps.find.outputs.has_tests }}
@@ -89,29 +95,51 @@ jobs:
             for n in $plugins; do SELECTED[$n]=1; done
           fi
 
-          # Name of the branch a plain clone lands on. Upstream used to
-          # develop in `v2.0`; that branch is gone and HEAD now points to
-          # `master` (next major). Resolve it instead of hardcoding a name,
-          # so the job labels stay honest if it moves again.
-          DEFAULT_BRANCH=$(git ls-remote --symref "$REPO" HEAD 2>/dev/null \
-            | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2; exit}')
-          DEFAULT_BRANCH="${DEFAULT_BRANCH:-default}"
+          # Read the upstream refs once: the default branch (a plain clone
+          # lands on HEAD; it used to be `v2.0`, it is now `master`, the next
+          # major) and the release tags. A network error must never be read as
+          # "tag absent", which would silently drop a blocking job: retry
+          # (like cloneWithRetry in mcp/lib.js) and fail the step if it
+          # does not work.
+          DEFAULT_BRANCH=""
+          declare -A TAG_KNOWN=()
+          read_upstream_refs() {
+            local out sha ref
+            out=$(timeout 60 git ls-remote --symref "$REPO" HEAD 'refs/tags/v*') || return 1
+            DEFAULT_BRANCH=""
+            TAG_KNOWN=()
+            while IFS=$'\t' read -r sha ref; do
+              case "$sha" in
+                "ref: refs/heads/"*)
+                  [ "$ref" = "HEAD" ] && DEFAULT_BRANCH="${sha#ref: refs/heads/}"
+                  ;;
+                *)
+                  case "$ref" in
+                    refs/tags/v*) ref="${ref#refs/tags/}"; TAG_KNOWN["${ref%^\{\}}"]=1 ;;
+                  esac
+                  ;;
+              esac
+            done <<< "$out"
+            # An answer without a default branch or without tags is abnormal
+            if [ -z "$DEFAULT_BRANCH" ] || [ ${#TAG_KNOWN[@]} -eq 0 ]; then
+              echo "git ls-remote answered without default branch or v* tags" >&2
+              return 1
+            fi
+          }
+          attempts=5
+          for attempt in $(seq 1 "$attempts"); do
+            if read_upstream_refs; then break; fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              echo "::error::Cannot read the refs of $REPO after $attempts attempts"
+              exit 1
+            fi
+            wait=$((3 * 2 ** (attempt - 1)))
+            echo "ls-remote attempt $attempt/$attempts failed, retrying in ${wait}s"
+            sleep "$wait"
+          done
           echo "Upstream default branch: $DEFAULT_BRANCH"
 
-          # Cache of already-checked tags across plugins
-          declare -A TAG_KNOWN
-          tag_exists() {
-            local tag="$1"
-            if [ -z "${TAG_KNOWN[$tag]+x}" ]; then
-              if git ls-remote --tags "$REPO" "$tag" 2>/dev/null \
-                   | grep -Eq "refs/tags/${tag}(\^\{\})?$"; then
-                TAG_KNOWN[$tag]=1
-              else
-                TAG_KNOWN[$tag]=0
-              fi
-            fi
-            [ "${TAG_KNOWN[$tag]}" = "1" ]
-          }
+          tag_exists() { [ -n "${TAG_KNOWN[$1]+x}" ]; }
 
           entries=()
           container_entries=()
@@ -197,7 +225,7 @@ jobs:
   # The prove → JUnit converter is what produces the certification evidence;
   # keep its own unit tests independent from the (slow) plugin matrix.
   mcp-tests:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: mcp tooling unit tests
     steps:
       - uses: actions/checkout@v5
@@ -214,7 +242,7 @@ jobs:
   autoconfig:
     needs: discover
     if: needs.discover.outputs.autoconfig == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: open-bastion-plugins-autoconfig
     steps:
       - uses: actions/checkout@v5
@@ -243,7 +271,7 @@ jobs:
   store-tests:
     needs: discover
     if: needs.discover.outputs.store == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: store client tests
     steps:
       - uses: actions/checkout@v5
@@ -260,7 +288,7 @@ jobs:
   test:
     needs: discover
     if: needs.discover.outputs.has_tests == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: ${{ matrix.plugin }} @ ${{ matrix.label }}
     # The upstream default branch is a development line (formerly `v2.0`, now
     # `master`, i.e. the next major): a breaking change there must show up as
@@ -328,7 +356,7 @@ jobs:
   test-container:
     needs: discover
     if: needs.discover.outputs.has_container_tests == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     container: ${{ matrix.container }}
     name: ${{ matrix.plugin }} @ ${{ matrix.label }} (${{ matrix.container }})
     # Same rule as `test`: only released tags gate a merge.
@@ -493,7 +521,7 @@ jobs:
   validate-overrides:
     needs: discover
     if: needs.discover.outputs.overrides == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: validate manager-overrides
     steps:
       - uses: actions/checkout@v5
@@ -556,7 +584,7 @@ jobs:
   # A missing key does not fail at install time: the portal just shows the
   # key name, so this is the only place a gap gets caught.
   check-translations:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: check translations
     steps:
       - uses: actions/checkout@v5
