@@ -350,6 +350,10 @@ cd mcp && npm install --no-audit --no-fund
 Exit code from `prove` propagates all the way up, so a failing test
 fails the job.
 
+Jobs run on GitHub-hosted runners, unless the `CI_RUNNER` repository
+variable holds the label of self-hosted runners. Pull requests from
+forks and `v*` tags always stay on GitHub-hosted runners.
+
 By default jobs run directly on the `ubuntu-latest` runner. A plugin
 that needs a dependency the Ubuntu runner lacks can set
 `plugin.json:ci_container` to a container image (e.g. `"debian:trixie"`);

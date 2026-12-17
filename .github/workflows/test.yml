@@ -9,9 +9,12 @@ on:
 env:
   LLNG_REPO: https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng.git
 
+# CI_RUNNER, set while self-hosted runners are up, routes the jobs to them.
+# Pull requests from forks never go there (a job is root on that machine),
+# nor do tags: the release evidence comes from GitHub-hosted runners.
 jobs:
   discover:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       has_tests: ${{ steps.find.outputs.has_tests }}
@@ -219,7 +222,7 @@ jobs:
   # The prove → JUnit converter is what produces the certification evidence;
   # keep its own unit tests independent from the (slow) plugin matrix.
   mcp-tests:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: mcp tooling unit tests
     steps:
       - uses: actions/checkout@v5
@@ -236,7 +239,7 @@ jobs:
   autoconfig:
     needs: discover
     if: needs.discover.outputs.autoconfig == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: open-bastion-plugins-autoconfig
     steps:
       - uses: actions/checkout@v5
@@ -265,7 +268,7 @@ jobs:
   store-tests:
     needs: discover
     if: needs.discover.outputs.store == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: store client tests
     steps:
       - uses: actions/checkout@v5
@@ -282,7 +285,7 @@ jobs:
   test:
     needs: discover
     if: needs.discover.outputs.has_tests == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: ${{ matrix.plugin }} @ ${{ matrix.label }}
     # The upstream default branch is a development line (formerly `v2.0`, now
     # `master`, i.e. the next major): a breaking change there must show up as
@@ -350,7 +353,7 @@ jobs:
   test-container:
     needs: discover
     if: needs.discover.outputs.has_container_tests == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     container: ${{ matrix.container }}
     name: ${{ matrix.plugin }} @ ${{ matrix.label }} (${{ matrix.container }})
     # Same rule as `test`: only released tags gate a merge.
@@ -515,7 +518,7 @@ jobs:
   validate-overrides:
     needs: discover
     if: needs.discover.outputs.overrides == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: validate manager-overrides
     steps:
       - uses: actions/checkout@v5
@@ -578,7 +581,7 @@ jobs:
   # A missing key does not fail at install time: the portal just shows the
   # key name, so this is the only place a gap gets caught.
   check-translations:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
     name: check translations
     steps:
       - uses: actions/checkout@v5
