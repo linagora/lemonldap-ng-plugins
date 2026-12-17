@@ -10,8 +10,11 @@ env:
   LLNG_REPO: https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng.git
 
 # CI_RUNNER, set while self-hosted runners are up, routes the jobs to them.
-# Pull requests from forks never go there (a job is root on that machine),
-# nor do tags: the release evidence comes from GitHub-hosted runners.
+# Tags stay on GitHub-hosted runners, as they produce the release evidence.
+# So do pull requests from forks, but this is no security boundary: a pull
+# request can edit `runs-on`. What protects the machine (a job is root
+# there) is the approval required for external contributors: check
+# .github/workflows/ before approving a run.
 jobs:
   discover:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !startsWith(github.ref, 'refs/tags/') && vars.CI_RUNNER || 'ubuntu-latest' }}
