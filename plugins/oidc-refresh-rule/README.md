@@ -79,9 +79,15 @@ returns a value, for example `typeMacro = $type // ""` and the rule
 `$typeMacro eq "ok"`. Avoid a rule directly on an attribute that may be
 absent from the user's entry.
 
-Do not use this option with a rule on the client address (`$ipAddr`,
-`$env->{REMOTE_ADDR}`) or on the time of day: at refresh the request comes
-from the RP, not from the user.
+A rule on `$ipAddr` stays valid for online tokens: the SSO session holds the
+address of the user. As usual in LLNG, refreshing the attributes computes
+`$ipAddr` and the macros again, from the current request:
+
+- offline token: `$ipAddr` is the address of the RP, at each refresh;
+- online token: after `POST /refreshsessions`, it is the address of the caller.
+
+`$env->{REMOTE_ADDR}` is always the address of the RP. A rule on the time of
+day is evaluated at the time of the refresh.
 
 ## Limits
 
