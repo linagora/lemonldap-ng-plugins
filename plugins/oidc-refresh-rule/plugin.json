@@ -1,0 +1,21 @@
+{
+  "name": "oidc-refresh-rule",
+  "version": "0.7.5",
+  "summary": "Re-evaluate the RP access rule when a refresh token is used",
+  "description": "LLNG checks the access rule of an OIDC RP (`oidcRPMetaDataOptionsRule`) when tokens are first issued, not when a refresh token is used. A user who lost access keeps getting access tokens from a refresh token: until the SSO session ends for an online token, until the token expires for an offline one. This plugin evaluates the rule again at each refresh and, when it is false, deletes the refresh token and answers `invalid_grant`. Opt-in per RP.",
+  "author": "Xavier Guimard <yadd@debian.org>",
+  "license": "GPL-2.0",
+  "llng_compat": ">=2.23.2",
+  "customPlugins": "::Plugins::OIDCRefreshRule",
+  "tags": [
+    "oidc",
+    "oauth2"
+  ],
+  "homepage": "https://github.com/linagora/lemonldap-ng-plugins",
+  "autoload": [
+    {
+      "condition": "or::oidcRPMetaDataOptions/*/oidcRPMetaDataOptionsRefreshRule",
+      "module": "::Plugins::OIDCRefreshRule"
+    }
+  ]
+}

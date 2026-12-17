@@ -1,0 +1,26 @@
+{
+  "attributes": {
+    "oidcRPMetaDataOptionsRefreshRule": {
+      "type": "bool",
+      "default": 0,
+      "documentation": "Evaluate the access rule of this RP again each time a refresh token is used. If the rule is false, the refresh token is deleted and the request is refused with `invalid_grant`."
+    }
+  },
+  "ctrees": {
+    "oidcRPMetaDataNode": {
+      "insert_into": "oidcRPMetaDataOptions/security",
+      "insert_after": "oidcRPMetaDataOptionsAuthnRequireNonce",
+      "nodes": [
+        "oidcRPMetaDataOptionsRefreshRule"
+      ]
+    }
+  },
+  "lang": {
+    "oidcRPMetaDataOptionsRefreshRule": {
+      "en": "Check the access rule at refresh",
+      "fr": "Vérifier la règle d'accès au rafraîchissement",
+      "es": "Comprobar la regla de acceso al refrescar",
+      "it": "Verifica la regola di accesso al refresh"
+    }
+  }
+}
