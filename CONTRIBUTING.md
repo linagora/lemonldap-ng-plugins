@@ -309,6 +309,32 @@ default-branch jobs are `continue-on-error`: they are an early-warning
 signal, and only the released-tag jobs gate a merge. Their failures are
 still visible in the run summary — check them before blaming your patch.
 
+#### What a pull request runs
+
+A push to `main` or a `v*` tag always runs everything (tags feed the
+release evidence). A pull request only runs the jobs its changes can
+affect; `discover` computes this with `mcp/affected.js` from the diff
+between the merge commit and its first parent:
+
+| Changed path                                              | Runs                                                              |
+| --------------------------------------------------------- | ----------------------------------------------------------------- |
+| `*.md`, `mcp/test/`                                       | nothing                                                           |
+| `.github/workflows/test.yml`, `mcp/` (except `mcp/test/` and `mcp/*.md`) | everything (decided by `discover` itself, not by `affected.js`) |
+| `plugins/<name>/`, `open-bastion/llng/plugins/<name>/`    | `<name>` and every plugin whose dependency closure contains it    |
+| `open-bastion` (submodule bump), `.gitmodules`            | every plugin of the submodule (and dependents), override lint     |
+| any `manager-overrides/`                                  | manager-overrides lint                                            |
+| `store/`                                                  | store tests (`store/scripts/llng-build-manager-files`: also lint) |
+| `debian/`                                                 | autoconfig tests                                                  |
+| anything else (`rpm/`, `crowdsec-filters/`, ...)          | nothing                                                           |
+
+The closure is the one `prepare` builds: `depends` transitively, plus
+`test_depends` for the plugin under test only. An inter-plugin dependency
+that is not declared in `plugin.json` is therefore invisible to the
+selection and a breakage would only show on `main`: declare `depends` /
+`test_depends`. A plugin whose dependencies cannot be resolved (for
+example a dependency was removed) is always selected, so that its own job
+reports the error. The mcp unit tests and the translation check always run.
+
 Each matrix job does the same thing a contributor does locally:
 
 ```sh

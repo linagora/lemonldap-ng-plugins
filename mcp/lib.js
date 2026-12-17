@@ -259,7 +259,7 @@ async function readPluginJson(pluginName) {
 // tested — test-only deps (`test_depends`). Test-only deps are *never*
 // part of the shipped package metadata; they exist purely so our tooling
 // can stand up fixtures a plugin's tests interact with.
-async function resolveDependencies(root, opts = {}) {
+export async function resolveDependencies(root, opts = {}) {
   const { noDeps = false, extra = [] } = opts;
   const visited = new Set();
   const order = [];
