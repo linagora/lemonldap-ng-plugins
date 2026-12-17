@@ -309,6 +309,9 @@ default-branch jobs are `continue-on-error`: they are an early-warning
 signal, and only the released-tag jobs gate a merge. Their failures are
 still visible in the run summary — check them before blaming your patch.
 
+If `discover` cannot read the upstream refs (after 5 attempts), it fails
+rather than guessing which tags exist.
+
 #### What a pull request runs
 
 A push to `main` or a `v*` tag always runs everything (tags feed the

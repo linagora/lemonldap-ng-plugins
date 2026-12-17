@@ -89,29 +89,51 @@ jobs:
             for n in $plugins; do SELECTED[$n]=1; done
           fi
 
-          # Name of the branch a plain clone lands on. Upstream used to
-          # develop in `v2.0`; that branch is gone and HEAD now points to
-          # `master` (next major). Resolve it instead of hardcoding a name,
-          # so the job labels stay honest if it moves again.
-          DEFAULT_BRANCH=$(git ls-remote --symref "$REPO" HEAD 2>/dev/null \
-            | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2; exit}')
-          DEFAULT_BRANCH="${DEFAULT_BRANCH:-default}"
+          # Read the upstream refs once: the default branch (a plain clone
+          # lands on HEAD; it used to be `v2.0`, it is now `master`, the next
+          # major) and the release tags. A network error must never be read as
+          # "tag absent", which would silently drop a blocking job: retry
+          # (like cloneWithRetry in mcp/lib.js) and fail the step if it
+          # does not work.
+          DEFAULT_BRANCH=""
+          declare -A TAG_KNOWN=()
+          read_upstream_refs() {
+            local out sha ref
+            out=$(timeout 60 git ls-remote --symref "$REPO" HEAD 'refs/tags/v*') || return 1
+            DEFAULT_BRANCH=""
+            TAG_KNOWN=()
+            while IFS=$'\t' read -r sha ref; do
+              case "$sha" in
+                "ref: refs/heads/"*)
+                  [ "$ref" = "HEAD" ] && DEFAULT_BRANCH="${sha#ref: refs/heads/}"
+                  ;;
+                *)
+                  case "$ref" in
+                    refs/tags/v*) ref="${ref#refs/tags/}"; TAG_KNOWN["${ref%^\{\}}"]=1 ;;
+                  esac
+                  ;;
+              esac
+            done <<< "$out"
+            # An answer without a default branch or without tags is abnormal
+            if [ -z "$DEFAULT_BRANCH" ] || [ ${#TAG_KNOWN[@]} -eq 0 ]; then
+              echo "git ls-remote answered without default branch or v* tags" >&2
+              return 1
+            fi
+          }
+          attempts=5
+          for attempt in $(seq 1 "$attempts"); do
+            if read_upstream_refs; then break; fi
+            if [ "$attempt" -eq "$attempts" ]; then
+              echo "::error::Cannot read the refs of $REPO after $attempts attempts"
+              exit 1
+            fi
+            wait=$((3 * 2 ** (attempt - 1)))
+            echo "ls-remote attempt $attempt/$attempts failed, retrying in ${wait}s"
+            sleep "$wait"
+          done
           echo "Upstream default branch: $DEFAULT_BRANCH"
 
-          # Cache of already-checked tags across plugins
-          declare -A TAG_KNOWN
-          tag_exists() {
-            local tag="$1"
-            if [ -z "${TAG_KNOWN[$tag]+x}" ]; then
-              if git ls-remote --tags "$REPO" "$tag" 2>/dev/null \
-                   | grep -Eq "refs/tags/${tag}(\^\{\})?$"; then
-                TAG_KNOWN[$tag]=1
-              else
-                TAG_KNOWN[$tag]=0
-              fi
-            fi
-            [ "${TAG_KNOWN[$tag]}" = "1" ]
-          }
+          tag_exists() { [ -n "${TAG_KNOWN[$1]+x}" ]; }
 
           entries=()
           container_entries=()
