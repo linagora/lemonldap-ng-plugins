@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### oidc-refresh-rule (new)
+
+- **Access rule checked at refresh**: with `oidcRPMetaDataOptionsRefreshRule`,
+  a refresh token is refused (`invalid_grant`) and deleted when the RP rule is
+  false. See the [README](plugins/oidc-refresh-rule/README.md).
+
 ## v0.7.5 - 2026-12-05
 
 Touched plugins bumped to **0.7.5** in lockstep. Security release from the

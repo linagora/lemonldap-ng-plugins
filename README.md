@@ -172,6 +172,7 @@ are published from this store like the others.
 | [oidc-federation](plugins/oidc-federation)                     | OpenID Connect Federation (server side)                   | beta   |
 | [oidc-global-scopes](plugins/oidc-global-scopes)               | Global OIDC scopes and claim mapping for all RPs          | beta   |
 | [oidc-id-jag](plugins/oidc-id-jag)                             | Cross-App Access — Identity Assertion JWT (ID-JAG)        | alpha  |
+| [oidc-refresh-rule](plugins/oidc-refresh-rule)                 | Check the RP access rule when a refresh token is used     | beta   |
 
 ### Companion Debian packages
 
