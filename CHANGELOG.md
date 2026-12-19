@@ -8,6 +8,11 @@
   a refresh token is refused (`invalid_grant`) and deleted when the RP rule is
   false. See the [README](plugins/oidc-refresh-rule/README.md).
 
+### reports
+
+- The browser detection of `/reports/apps` and `/reports/browsers` takes less
+  time on unusual User-Agents. The reports are unchanged.
+
 ## v0.7.5 - 2026-12-05
 
 Touched plugins bumped to **0.7.5** in lockstep. Security release from the
