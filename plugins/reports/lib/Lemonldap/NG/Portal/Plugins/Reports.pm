@@ -233,12 +233,12 @@ sub browser {
     return "Samsung Browser $1" if $rest =~ m#SamsungBrowser/(\S+)#;
     return "Firefox $1"         if $rest =~ m#Firefox/(\d[\.\d]*)$#;
     return "Safari $1"
-      if $rest =~ m#Version/(\d[\.\d]*)\s+(?:.*\s+)?Safari/(\d[\.\d]*)$#;
+      if $rest =~ m#Version/(\d[\.\d]*)\s(?:.*\s)?Safari/(\d[\.\d]*)$#;
     return "Chrome $1"
       if $rest =~
-      m#(?:Chrome|CriOS)/(\d[\.\d]*)\s+(?:.*\s+)?Safari/(\d[\.\d]*)$#;
+      m#(?:Chrome|CriOS)/(\d[\.\d]*)\s(?:.*\s)?Safari/(\d[\.\d]*)$#;
     return "GSA $1"
-      if $rest =~ m#GSA/(\d[\.\d]*)\s+(?:.*\s+)?Safari/(\d[\.\d]*)$#;
+      if $rest =~ m#GSA/(\d[\.\d]*)\s(?:.*\s)?Safari/(\d[\.\d]*)$#;
     return $br if $br;
     return "Unknown $rest";
 }
