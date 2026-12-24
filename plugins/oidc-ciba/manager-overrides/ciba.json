@@ -25,6 +25,11 @@
       "default": 5,
       "documentation": "CIBA polling interval (seconds)"
     },
+    "oidcServiceCibaAuthnLevel": {
+      "type": "int",
+      "default": 0,
+      "documentation": "Authentication level of the CIBA external authentication channel"
+    },
     "oidcServiceCibaChoice": {
       "type": "text",
       "documentation": "authChoiceModules entry used to resolve the user when authentication = Choice"
@@ -84,7 +89,8 @@
             "oidcServiceCibaChoice",
             "oidcServiceCibaAuthenticationChannelUrl",
             "oidcServiceCibaAuthenticationChannelSecret",
-            "oidcServiceCibaCallbackSecret"
+            "oidcServiceCibaCallbackSecret",
+            "oidcServiceCibaAuthnLevel"
           ]
         }
       ]
@@ -174,6 +180,12 @@
       "fr": "Secret de callback",
       "es": "Secreto de callback",
       "it": "Segreto di callback"
+    },
+    "oidcServiceCibaAuthnLevel": {
+      "en": "Authentication level of the external channel",
+      "fr": "Niveau d'authentification du canal externe",
+      "es": "Nivel de autenticación del canal externo",
+      "it": "Livello di autenticazione del canale esterno"
     },
     "oidcRPMetaDataOptionsAllowCIBA": {
       "en": "Allow CIBA",

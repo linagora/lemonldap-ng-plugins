@@ -169,12 +169,24 @@ sub backchannelAuthentication {
 
     $self->logger->debug("CIBA resolved user: $user");
 
+    # The user is only looked up here: the strength of the authentication is
+    # that of the external channel, as declared by the administrator.
+    $user_info->{authenticationLevel} = $self->_channelAuthnLevel;
+
     # The RP rule is evaluated once the user is known, before the pending
     # session is created.
     $req->userData($user_info);
     unless ( $self->_checkCibaRule( $req, $rp, $user_info ) ) {
         $self->userLogger->warn("CIBA: user $user refused by the RP rule");
         return $self->_cibaError( $req, 'access_denied', 403 );
+    }
+
+    unless ( $self->_checkCibaAuthnLevel( $req, $rp, $user_info ) ) {
+        $self->userLogger->warn(
+"CIBA: authentication level of the external channel is too low for RP $rp"
+        );
+        return $self->_cibaError( $req, 'access_denied', 403,
+            'insufficient authentication level' );
     }
 
     # Resolve the scope now that the user (and their groups/macros) is known.
@@ -354,6 +366,14 @@ sub _backchannelAuthenticationAuthImpl {
     unless ( $self->_checkCibaRule( $req, $rp, $req->userData ) ) {
         $self->userLogger->warn("CIBA: user $user refused by the RP rule");
         return $self->_cibaError( $req, 'access_denied', 403 );
+    }
+
+    unless ( $self->_checkCibaAuthnLevel( $req, $rp, $req->userData ) ) {
+        $self->userLogger->warn(
+"CIBA: authentication level of user $user is too low for RP $rp"
+        );
+        return $self->_cibaError( $req, 'access_denied', 403,
+            'insufficient authentication level' );
     }
 
     # Resolve the scope now that the user is known; only the result is used.
@@ -703,6 +723,18 @@ sub handleCibaGrant {
             return PE_SENDRESPONSE;
         }
 
+        # Same for the authentication level required by the RP
+        unless ( $self->_checkCibaAuthnLevel( $req, $rp, $sessionInfo ) ) {
+            $self->userLogger->warn(
+"CIBA grant: authentication level is too low for RP $rp"
+            );
+            $self->_deleteCibaSession($auth_req_id);
+            $session->remove;
+            $req->response(
+                $self->oidc->sendOIDCError( $req, 'access_denied', 400 ) );
+            return PE_SENDRESPONSE;
+        }
+
         # The scope was resolved at /bc-authorize; keep the openid invariant.
         unless ( $self->_hasOpenidScope($scope) ) {
             $self->_deleteCibaSession($auth_req_id);
@@ -843,6 +875,22 @@ sub _checkCibaRule {
     return $rule->( $req, { %{ $data || {} }, _oidc_grant_type => 'ciba' } )
       ? 1
       : 0;
+}
+
+# Compare the authentication level with the one required by the RP, as core
+# does on the authorization endpoint.
+sub _checkCibaAuthnLevel {
+    my ( $self, $req, $rp, $data ) = @_;
+    my $rule = $self->oidc->rpLevelRules->{$rp} or return 1;
+    return ( $data->{authenticationLevel} || 0 ) >=
+      ( $rule->( $req, $data ) || 0 ) ? 1 : 0;
+}
+
+# Level an authentication through the external channel is worth. Only the
+# configuration sets it: the callback cannot claim one.
+sub _channelAuthnLevel {
+    my ($self) = @_;
+    return $self->conf->{oidcServiceCibaAuthnLevel} || 0;
 }
 
 sub _resolveUserFromHint {
@@ -1166,7 +1214,8 @@ sub _createUserSessionForCiba {
         _scope      => $cibaSession->{scope},
         _clientId   =>
           $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsClientID},
-        _clientConfKey => $rp,
+        _clientConfKey      => $rp,
+        authenticationLevel => $self->_channelAuthnLevel,
     };
 
     # Create the session
