@@ -101,8 +101,8 @@ the request gets `access_denied`. Direct approval compares it with the level of
 the user's session. With the external channel, the level is the one you declare
 in `oidcServiceCibaAuthnLevel` (the callback cannot choose it): it is checked
 before the device is notified and again when the tokens are issued. It is also
-the `$authenticationLevel` seen by the access rule, and sets the `acr` of the
-ID token. Unset, it is `0`: any RP requiring a level refuses the external
+the `$authenticationLevel` seen by the access rule and the scope rules, and sets
+the `acr` of the ID token. Unset, it is `0`: any RP requiring a level refuses the external
 channel.
 
 The level is recorded when the user approves: lowering the parameter afterwards
