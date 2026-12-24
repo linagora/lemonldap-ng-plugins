@@ -52,6 +52,7 @@ In the Manager, under **OpenID Connect Service** > **CIBA**:
 | `oidcServiceCibaAuthenticationChannelUrl`    |                 | External auth channel URL                   |
 | `oidcServiceCibaAuthenticationChannelSecret` |                 | Secret for outgoing auth channel requests   |
 | `oidcServiceCibaCallbackSecret`              |                 | Secret expected from auth channel callbacks |
+| `oidcServiceCibaAuthnLevel`                  | `0`             | Authentication level of the auth channel    |
 
 ### Per-RP Settings
 
@@ -93,6 +94,16 @@ user is known, and again when the tokens are issued, with
 `oidcRPMetaDataScopeRules`, `oidcServiceAllowOnlyDeclaredScopes` and the
 `oidcResolveScope` hooks apply. Public clients
 (`oidcRPMetaDataOptionsPublic`) are refused on both backchannel routes.
+
+The authentication level required by the RP
+(`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) is enforced, else
+the request gets `access_denied`. Direct approval compares it with the level of
+the user's session. With the external channel, the level is the one you declare
+in `oidcServiceCibaAuthnLevel` (the callback cannot choose it): it is checked
+before the device is notified and again when the tokens are issued. It is also
+the `$authenticationLevel` seen by the access rule, and sets the `acr` of the
+ID token. Unset, it is `0`: any RP requiring a level refuses the external
+channel.
 
 ## How It Works
 
