@@ -1325,11 +1325,13 @@ subtest "CIBA: a public client is refused" => sub {
 # Authentication level required by the RP
 sub bcAuthorize {
     my ( $client, %opts ) = @_;
-    my $query = buildForm( {
+    my $params = delete $opts{params} || {};
+    my $query  = buildForm( {
             client_id     => "rpid$client",
             client_secret => "rpsecret$client",
             scope         => 'openid',
             login_hint    => 'dwho',
+            %$params,
     } );
     return $op->_post(
         '/oauth2/bc-authorize',
@@ -1357,12 +1359,13 @@ sub approve {
 }
 
 sub cibaGrant {
-    my ( $client, $auth_req_id ) = @_;
+    my ( $client, $auth_req_id, %params ) = @_;
     my $query = buildForm( {
             client_id     => "rpid$client",
             client_secret => "rpsecret$client",
             grant_type    => 'urn:openid:params:grant-type:ciba',
             auth_req_id   => $auth_req_id,
+            %params,
     } );
     return $op->_post(
         '/oauth2/token',
@@ -1390,13 +1393,15 @@ sub userSessionId {
 }
 
 sub expectLevelRefusal {
-    my ($auth_req_id) = @_;
+    my ( $auth_req_id, $client, %params ) = @_;
+    $client //= '_mfa';
     my $sid = userSessionId($auth_req_id);
     ok( $sid, 'a user session exists' );
-    expectReject( cibaGrant( '_mfa', $auth_req_id ), 400, 'access_denied' );
+    expectReject( cibaGrant( $client, $auth_req_id, %params ),
+        400, 'access_denied' );
     ok( !$op->p->getApacheSession( $sid, kind => 'SSO' ),
         'the user session is removed' );
-    expectReject( cibaGrant( '_mfa', $auth_req_id ), 400, 'invalid_grant' );
+    expectReject( cibaGrant( $client, $auth_req_id ), 400, 'invalid_grant' );
 }
 
 subtest "CIBA authentication level: direct path" => sub {
@@ -1490,6 +1495,221 @@ subtest "CIBA authentication level: RP without required level" => sub {
     my $tokens = expectJSON( cibaGrant( '', $auth_req_id ) );
     is( getJWTPayload( $tokens->{id_token} )->{acr},
         'loa-0', 'acr is unchanged with the parameter unset' );
+};
+
+# acr_values raises the required level
+subtest "CIBA acr_values: direct path" => sub {
+    my $id  = $op->login('dwho');    # Demo session: level 1
+    my $try = sub {
+        my ( $client, $acr ) = @_;
+        return bcAuthorize(
+            $client,
+            cookie => "lemonldap=$id",
+            params => { acr_values => $acr },
+        );
+    };
+
+    # RP without a required level, then RP requiring level 1
+    for my $client ( '', '_low' ) {
+        ok( expectJSON( $try->( $client, 'loa-1' ) )->{access_token},
+            "rp$client: loa-1 accepted" );
+        expectReject( $try->( $client, 'loa-3' ), 403, 'access_denied' );
+        ok( expectJSON( $try->( $client, 'foo' ) )->{access_token},
+            "rp$client: unknown acr ignored" );
+        ok( expectJSON( $try->( $client, 'loa-1 loa-3' ) )->{access_token},
+            "rp$client: the first value is used" );
+        expectReject( $try->( $client, 'foo loa-3 loa-1' ),
+            403, 'access_denied' );
+    }
+
+    # A lower acr does not lower the requirement of the RP
+    expectReject( $try->( '_mfa', 'loa-1' ), 403, 'access_denied' );
+
+    $op->_get( '/', cookie => "lemonldap=$id", query => 'logout' );
+};
+
+subtest "CIBA acr_values: external channel" => sub {
+    @ciba_notifications = ();
+    expectReject( bcAuthorize( '', params => { acr_values => 'loa-1' } ),
+        403, 'access_denied' );
+    is( scalar(@ciba_notifications), 0, 'the channel is not called' );
+    ok(
+        expectJSON( bcAuthorize( '', params => { acr_values => 'foo' } ) )
+          ->{auth_req_id},
+        'unknown acr ignored'
+    );
+
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    @ciba_notifications = ();
+    expectReject( bcAuthorize( '', params => { acr_values => 'loa-4' } ),
+        403, 'access_denied' );
+    is( scalar(@ciba_notifications), 0, 'the channel is not called' );
+
+    my $auth_req_id =
+      expectJSON( bcAuthorize( '', params => { acr_values => 'loa-3' } ) )
+      ->{auth_req_id};
+    ok( $auth_req_id, 'sufficient channel level: accepted' );
+    is( scalar(@ciba_notifications), 1, 'the channel is called' );
+    approve($auth_req_id);
+    ok( expectJSON( cibaGrant( '', $auth_req_id ) )->{access_token},
+        'Got access_token' );
+};
+
+subtest "CIBA acr_values: re-checked at issuance" => sub {
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    my $auth_req_id =
+      expectJSON( bcAuthorize( '', params => { acr_values => 'loa-2' } ) )
+      ->{auth_req_id};
+    cibaConf()->{oidcServiceCibaAuthnLevel} = 1;
+    approve($auth_req_id);
+
+    # The acr_values of the token request cannot weaken the stored one
+    expectLevelRefusal( $auth_req_id, '', acr_values => 'loa-1' );
+};
+
+# Issuer-wide rule (issuerDBOpenIDConnectRule)
+sub issuer {
+    return $op->p->loadedModules
+      ->{'Lemonldap::NG::Portal::Issuer::OpenIDConnect'};
+}
+
+sub compileRule {
+    my ($rule) = @_;
+    my $hd = $op->p->HANDLER;
+    return $hd->buildSub( $hd->substitute($rule) );
+}
+
+subtest "CIBA issuer rule: direct path" => sub {
+    my $id = $op->login('dwho');
+    {
+        local issuer()->{rule} =
+          compileRule('$uid eq "dwho" and $authenticationLevel > 1');
+        expectReject( bcAuthorize( '', cookie => "lemonldap=$id" ),
+            403, 'access_denied' );
+    }
+    {
+        local issuer()->{rule} =
+          compileRule('$uid eq "dwho" and $authenticationLevel == 1');
+        ok(
+            expectJSON( bcAuthorize( '', cookie => "lemonldap=$id" ) )
+              ->{access_token},
+            'allowed user accepted'
+        );
+    }
+    {
+        local issuer()->{rule} = undef;
+        expectReject( bcAuthorize( '', cookie => "lemonldap=$id" ),
+            403, 'access_denied' );
+    }
+    $op->_get( '/', cookie => "lemonldap=$id", query => 'logout' );
+};
+
+subtest "CIBA issuer rule: external channel" => sub {
+    local issuer()->{rule} = compileRule('$uid ne "dwho"');
+    @ciba_notifications = ();
+    expectReject( bcAuthorize(''), 403, 'access_denied' );
+    is( scalar(@ciba_notifications), 0, 'the channel is not called' );
+
+    local issuer()->{rule} = compileRule('$uid eq "dwho"');
+    ok( expectJSON( bcAuthorize('') )->{auth_req_id}, 'allowed user accepted' );
+};
+
+subtest "CIBA issuer rule: re-checked at issuance" => sub {
+    my $auth_req_id = expectJSON( bcAuthorize('') )->{auth_req_id};
+    approve($auth_req_id);
+    local issuer()->{rule} = compileRule('$uid ne "dwho"');
+    expectLevelRefusal( $auth_req_id, '' );
+};
+
+subtest "CIBA logs do not disclose session ids nor auth_req_id" => sub {
+    my ( @logs, $auth_req_id, $sid );
+    my $plugin =
+      $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::OIDCCIBA'};
+    my $missing = 'unknown_auth_req_id_0123456789';
+    my $wide    = "unknown_\x{e9}\x{2603}";
+    {
+        no strict 'refs';
+        no warnings 'redefine';
+        my %classes =
+          map { ( ref($_) => 1 ) } $plugin->logger, $plugin->userLogger;
+        my @globs;
+        for my $class ( keys %classes ) {
+            push @globs, map { "${class}::$_" } qw(debug info notice warn error);
+        }
+        my %saved = map { ( $_ => \&{$_} ) } @globs;
+        *{$_} = sub { push @logs, [ scalar(caller), $_[1] // '' ] }
+          for @globs;
+
+        eval {
+            $auth_req_id = expectJSON( bcAuthorize('') )->{auth_req_id};
+            approve($auth_req_id);
+            $sid = userSessionId($auth_req_id);
+            expectJSON( cibaGrant( '', $auth_req_id ) );
+
+            for my $bad ( $missing, $wide ) {
+                my $body = JSON->new->utf8->encode(
+                    { auth_req_id => $bad, status => 'approved' } );
+                expectReject(
+                    $op->_post(
+                        '/oauth2/ciba-callback',
+                        IO::String->new($body),
+                        accept => 'application/json',
+                        type   => 'application/json',
+                        length => length($body),
+                        custom => {
+                            HTTP_AUTHORIZATION => 'Bearer callback_secret'
+                        },
+                    ),
+                    400,
+                    'invalid_auth_req_id'
+                );
+            }
+            {
+                my $body = "auth_req_id=$missing";
+                expectReject(
+                    $op->_post(
+                        '/oauth2/ciba-callback',
+                        IO::String->new($body),
+                        accept => 'application/json',
+                        type   => 'application/json',
+                        length => length($body),
+                        custom => {
+                            HTTP_AUTHORIZATION => 'Bearer callback_secret'
+                        },
+                    ),
+                    400,
+                    'invalid_request'
+                );
+            }
+            expectReject( cibaGrant( '', $missing ), 400, 'invalid_grant' );
+            expectReject( cibaGrant( '', 'unknown_%E2%98%83' ),
+                400, 'invalid_grant' );
+        };
+        my $error = $@;
+        *{$_} = $saved{$_} for @globs;
+        die $error if $error;
+    }
+
+    my @own =
+      map  { $_->[1] }
+      grep { $_->[0] =~ /OIDCCIBA/ or $_->[1] =~ /^CIBA/ } @logs;
+    ok( $sid && $auth_req_id, 'full flow done' );
+    ok( scalar( grep { /Created user session for dwho \(RP rp\)/ } @own ),
+        'logs captured' );
+    is( scalar( grep { /Session not found/ } @own ),
+        4, 'not-found requests logged' );
+    for my $secret ( $sid, $auth_req_id, $missing, $wide ) {
+        is_deeply( [ grep { index( $_, $secret ) >= 0 } @own ],
+            [], 'identifier not logged' );
+    }
+    is_deeply( [ grep { /Invalid JSON body./ } @own ],
+        [], 'the invalid body is not quoted' );
+    note "core: $_->[0]: $_->[1]"
+      for grep {
+        my $m = $_->[1];
+        $_->[0] !~ /OIDCCIBA/
+          and grep { index( $m, $_ ) >= 0 } $sid, $auth_req_id, $missing
+      } @logs;
 };
 
 clean_sessions();
