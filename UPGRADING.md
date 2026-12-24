@@ -7,6 +7,18 @@ by replacing the files.
 The full list of changes is in [CHANGELOG.md](CHANGELOG.md) — this document is
 the subset that requires a decision.
 
+## Unreleased
+
+- **oidc-ciba**: the authentication level required by the RP
+  (`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) is now enforced.
+  With the external authentication channel, set `oidcServiceCibaAuthnLevel` to
+  the level an authentication through that channel is really worth. Left unset
+  (`0`), **every RP that requires a level refuses the external channel**; with
+  `defaultAuthnLevel` set, that means every CIBA RP without its own level. Once
+  set, the parameter also changes the `acr` of the ID token and the
+  `$authenticationLevel` seen by access rules. Refresh tokens already issued
+  are not affected: revoke them if some were obtained below the required level.
+
 ## v0.7.5
 
 - **oidc-federation**: a federated `redirect_uri` must now be `https` (or

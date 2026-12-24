@@ -105,6 +105,13 @@ the `$authenticationLevel` seen by the access rule, and sets the `acr` of the
 ID token. Unset, it is `0`: any RP requiring a level refuses the external
 channel.
 
+The level is recorded when the user approves: lowering the parameter afterwards
+does not affect that request, raising the level the RP requires does. Macros and
+groups are computed before the channel level is known and do not see it. An RP
+level written as an expression on `$ip` or `$ENV{...}` sees the request of the
+RP server, not the user's device. Refresh tokens already issued are not checked
+again.
+
 ## How It Works
 
 1. **RP sends POST to `/oauth2/bc-authorize`** with client auth + user hint

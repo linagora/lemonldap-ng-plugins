@@ -13,6 +13,14 @@
 - The browser detection of `/reports/apps` and `/reports/browsers` takes less
   time on unusual User-Agents. The reports are unchanged.
 
+### oidc-ciba
+
+- **Required authentication level enforced**: the level set on the RP
+  (`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) applies to direct
+  approval and to the external channel, whose level is declared in the new
+  `oidcServiceCibaAuthnLevel`. **Check
+  [UPGRADING.md](UPGRADING.md#unreleased) before deploying.**
+
 ## v0.7.5 - 2026-12-05
 
 Touched plugins bumped to **0.7.5** in lockstep. Security release from the
