@@ -115,23 +115,14 @@ my $ta_entity_config_jwt = encode_jwt(
     extra_headers => { typ => 'entity-statement+jwt', kid => 'ta-key-1' },
 );
 
-# Subordinate Statement from TA about RP (signed by TA)
+# Subordinate Statement from TA about RP (signed by TA). It states no metadata,
+# which would replace the ones of the RP that the tests change.
 my $ta_sub_statement_payload = {
     iss      => $ta_entity_id,
     sub      => $rp_entity_id,
     iat      => time(),
     exp      => time() + 86400,
     jwks     => { keys => [$rp_jwk] },
-    metadata => {
-        openid_relying_party => {
-            client_id     => $rp_entity_id,
-            client_name   => 'Federated RP',
-            redirect_uris => ['https://rp-fed.example.com/callback'],
-            response_types => ['code'],
-            grant_types    => ['authorization_code'],
-            token_endpoint_auth_method => 'none',
-        },
-    },
 };
 
 my $ta_sub_statement_jwt = encode_jwt(
@@ -1274,6 +1265,607 @@ subtest 'the injective confKey suffix is at least 128 bits (GHSA-55pg)' => sub {
     ok( $hex, 'the key ends with a hex suffix' );
     ok( length($hex) >= 32, 'the hex suffix is at least 128 bits' )
       or diag("suffix length is " . length( $hex // '' ));
+};
+
+# Everything below shares these helpers
+sub signedBy {
+    my ( $payload, $who ) = @_;
+    my ( $key, $kid ) =
+        $who eq 'ta'  ? ( \$ta_private_key, 'ta-key-1' )
+      : $who eq 'reg' ? ( $reg_pk, 'rp-reg-key-1' )
+      :                 ( $rp_pk, 'rp-fed-key-1' );
+    return encode_jwt(
+        payload       => to_json( $payload, { utf8 => 1 } ),
+        alg           => 'RS256',
+        key           => $key,
+        extra_headers => { typ => 'entity-statement+jwt', kid => $kid },
+    );
+}
+
+# Metadata of an entity, stated by itself only
+sub leafMetadata {
+    my ( $payload, $who, %more ) = @_;
+    my $meta = $payload->{metadata}->{openid_relying_party};
+    return signedBy(
+        {
+            %$payload,
+            metadata => { openid_relying_party => { %$meta, %more } }
+        },
+        $who
+    );
+}
+
+# Statement of the anchor, without metadata
+sub bareStatement {
+    my ( $payload, %more ) = @_;
+    my %copy = ( %$payload, %more );
+    delete $copy{metadata} unless $more{metadata};
+    return signedBy( \%copy, 'ta' );
+}
+
+sub lazyRP {
+    my ($entity) = @_;
+    my %config;
+    $plugin->resolveRPFromFederation( undef, $entity, \%config );
+    return \%config;
+}
+
+sub registerRP {
+    my ( $entity, %more ) = @_;
+    my $body = to_json( {
+            client_id                  => $entity,
+            trust_chain                => 'ignored',
+            token_endpoint_auth_method => 'private_key_jwt',
+            jwks_uri => 'https://rp-reg.example.com/jwks.json',
+            %more,
+    } );
+    return $op->_post(
+        '/oauth2/register',
+        IO::String->new($body),
+        accept => 'application/json',
+        type   => 'application/json',
+        length => length($body),
+    );
+}
+
+my $confAcc = $op->p->loadedModules->{
+    'Lemonldap::NG::Portal::Plugins::OIDC::DynamicRegistration'}->confAcc;
+sub savedConf { return $confAcc->getConf( { raw => 1, noCache => 1 } ) }
+
+# Save the configuration as the Manager does, after a change of all the
+# options of one RP
+sub saveRP {
+    my ( $key, $options, %more ) = @_;
+    my $conf = savedConf();
+    if ($options) { $conf->{oidcRPMetaDataOptions}->{$key} = $options }
+    else          { delete $conf->{oidcRPMetaDataOptions}->{$key} }
+    $conf->{$_}->{$key} = $more{$_} for keys %more;
+    ok( $confAcc->saveConf($conf) > 0, 'configuration saved' );
+}
+
+subtest 'registration never replaces what the core did not load' => sub {
+    my $oidc  = $plugin->oidc;
+    my $key   = $plugin->_federationConfKey($reg_entity_id);
+    my $opts  = savedConf()->{oidcRPMetaDataOptions}->{$key};
+    my %saved = %{ $oidc->rpOptions };
+    ok( $opts, 'the RP was registered by a previous test' );
+
+    # What the core does with an RP which is deactivated or not valid
+    delete $oidc->rpOptions->{$key};
+
+    my %admin = (
+        %$opts,
+        oidcRPMetaDataOptionsRule       => '$uid eq "french"',
+        oidcRPMetaDataOptionsAuthnLevel => 5,
+    );
+    saveRP( $key, { %admin, oidcRPMetaDataOptionsActivation => 0 } );
+    my $num = savedConf()->{cfgNum};
+    is( registerRP($reg_entity_id)->[0], 400, 'deactivated RP: refused' );
+    my $conf = savedConf();
+    is( $conf->{cfgNum}, $num, 'nothing is saved' );
+    is( $conf->{oidcRPMetaDataOptions}->{$key}
+          ->{oidcRPMetaDataOptionsActivation},
+        0, 'still deactivated' );
+
+    # Same thing with the runtime list not reloaded yet
+    $oidc->rpOptions->{$key} = {%admin};
+    is( registerRP($reg_entity_id)->[0], 400, 'deactivated since the last load' );
+    delete $oidc->rpOptions->{$key};
+
+    # And if only the second hook sees it
+    my $req = bless {
+        data => {
+            federationChain      => [$reg_entity_config_payload],
+            federationEntityId   => $reg_entity_id,
+            federationRpMetadata => $reg_metadata,
+        }
+      },
+      't::FedRequest';
+    isnt( $plugin->federationRegisterClient( $req, {}, {} ),
+        0, 'the saving hook refuses it too' );
+
+    # A rule that does not compile: the entry is not loaded either
+    saveRP(
+        $key,
+        { %admin, oidcRPMetaDataOptionsRule => '$uid eq (' },
+        oidcRPMetaDataExportedVars       => { mail => 'mail' },
+        oidcRPMetaDataMacros             => { mymacro => '$uid' },
+        oidcRPMetaDataScopeRules         => { myscope => '1' },
+        oidcRPMetaDataOptionsExtraClaims => { myclaim => 'mail' },
+    );
+    is( registerRP($reg_entity_id)->[0], 201, 'RP not loaded: registered again' );
+    $conf = savedConf();
+    my $new = $conf->{oidcRPMetaDataOptions}->{$key};
+    is( $new->{oidcRPMetaDataOptionsRule}, '$uid eq (', 'its rule is kept' );
+    is( $new->{oidcRPMetaDataOptionsAuthnLevel}, 5, 'and its level' );
+    is( $new->{oidcRPMetaDataOptionsClientID}, $reg_entity_id, 'client_id' );
+    is_deeply( $conf->{oidcRPMetaDataExportedVars}->{$key},
+        { mail => 'mail' }, 'exported variables kept' );
+
+    # With the RP loaded, the core holds compiled code: it must not be saved
+    saveRP( $key, \%admin );
+    $oidc->rpOptions->{$key} = {%admin};
+    local $oidc->rpMacros->{$key}     = { mymacro => sub { 1 } };
+    local $oidc->rpScopeRules->{$key} = { myscope => sub { 1 } };
+    is( registerRP($reg_entity_id)->[0], 201, 'RP loaded: registered again' );
+    $conf = savedConf();
+    is_deeply( $conf->{oidcRPMetaDataMacros}->{$key},
+        { mymacro => '$uid' }, 'macros kept as they were' );
+    is_deeply( $conf->{oidcRPMetaDataScopeRules}->{$key},
+        { myscope => '1' }, 'scope rules kept as they were' );
+    is_deeply( $conf->{oidcRPMetaDataOptionsExtraClaims}->{$key},
+        { myclaim => 'mail' }, 'extra claims kept' );
+
+    # What always comes from the registration, and what does not
+    saveRP(
+        $key,
+        {
+            %admin,
+            oidcRPMetaDataOptionsClientID     => 'adminid',
+            oidcRPMetaDataOptionsAllowOffline => 0,
+            oidcRPMetaDataOptionsAuthMethod   => 'client_secret_post',
+            oidcRPMetaDataOptionsClientSecret => 'secret',
+            oidcRPMetaDataOptionsPublic       => 1,
+            oidcRPMetaDataOptionsRequirePKCE  => 1,
+        }
+    );
+    my $res = registerRP($reg_entity_id);
+    is( $res->[0], 201, 'registered with another client_id' );
+    is( from_json( $res->[2]->[0] )->{client_id},
+        'adminid', 'which is given in the answer' );
+    $new = savedConf()->{oidcRPMetaDataOptions}->{$key};
+    is( $new->{oidcRPMetaDataOptionsClientID}, 'adminid', 'and kept' );
+    is( $new->{oidcRPMetaDataOptionsRequirePKCE}, 1, 'PKCE kept' );
+    is( $new->{oidcRPMetaDataOptionsAllowOffline}, 1, 'offline: replaced' );
+    is( $new->{oidcRPMetaDataOptionsAuthMethod},
+        'private_key_jwt', 'authentication method: replaced' );
+    ok( !exists $new->{"oidcRPMetaDataOptions$_"}, "$_: removed" )
+      for qw(ClientSecret Public);
+
+    # RP configured by hand, which the core has not loaded
+    saveRP( $key, undef );
+    delete $oidc->rpOptions->{$key};
+    for my $field (qw(ClientID FederationEntityId)) {
+        my $conf = {
+            oidcRPMetaDataOptionsClientID       => 'byhand',
+            "oidcRPMetaDataOptions$field"       => $reg_entity_id,
+            oidcRPMetaDataOptionsActivation     => 0,
+        };
+        saveRP( 'byhand', $conf );
+        is( registerRP($reg_entity_id)->[0], 400, "same $field: refused" );
+        ok( !savedConf()->{oidcRPMetaDataOptions}->{$key},
+            'no second entry' );
+    }
+    saveRP( 'byhand', undef );
+
+    # Without the configuration, nothing can be decided
+    {
+        no warnings 'redefine';
+        local *Lemonldap::NG::Portal::Plugins::OpenIDFederation::_savedConf =
+          sub { return };
+        is( registerRP($reg_entity_id)->[0], 400, 'unreadable configuration' );
+    }
+    is( registerRP($reg_entity_id)->[0], 201, 'a new RP is still registered' );
+    $oidc->rpOptions( \%saved );
+};
+
+subtest 'an RP that declares the entity ID is never doubled' => sub {
+    ok( lazyRP($rp_entity_id)->{confKey}, 'control: resolved' );
+    for my $activation ( 0, 1 ) {
+        local $plugin->conf->{oidcRPMetaDataOptions}->{byhand} = {
+            oidcRPMetaDataOptionsClientID           => 'byhand',
+            oidcRPMetaDataOptionsFederationEntityId => $rp_entity_id,
+            oidcRPMetaDataOptionsActivation         => $activation,
+            oidcRPMetaDataOptionsRule               => '0',
+        };
+        ok( !lazyRP($rp_entity_id)->{confKey}, "Activation=$activation" );
+    }
+};
+
+# Module for configPlaceHolderModules
+{
+
+    package t::Placeholder;
+    our %values = ( entity => $reg_entity_id );
+    sub replace { return $values{ $_[2] } }
+    $INC{'t/Placeholder.pm'} = __FILE__;
+}
+
+subtest 'identifiers written with placeholders' => sub {
+    my $oidc = $plugin->oidc;
+    my $key  = $plugin->_federationConfKey($reg_entity_id);
+    my %saved = %{ $oidc->rpOptions };
+    delete $oidc->rpOptions->{$key};
+    saveRP( $key, undef );
+    my $acc = $plugin->confAcc;
+    local $acc->{useServerEnv}             = 1;
+    local $acc->{configPlaceHolderModules} = 'MYMOD=t::Placeholder';
+    local $ENV{FEDRP}   = $reg_entity_id;
+    local $ENV{FEDHOST} = 'rp-reg.example.com';
+    local $ENV{FEDOFF}  = 0;
+    delete local $ENV{FEDUNSET};
+
+    # What the lazy path says, with everything else valid
+    my $good = leafMetadata( $reg_entity_config_payload, 'reg',
+        redirect_uris => ['https://rp-reg.example.com/cb'] );
+    my $good_sub = bareStatement($reg_sub_statement_payload);
+    my $refused  = sub {
+        my ($name) = @_;
+        is( registerRP($reg_entity_id)->[0], 400, "registration: $name" );
+        ok( !savedConf()->{oidcRPMetaDataOptions}->{$key}, 'nothing saved' );
+        ok( !lazyRP($reg_entity_id)->{confKey}, "lazy: $name" );
+    };
+    my $jwt     = $reg_entity_config_jwt;
+    my $jwt_sub = $reg_sub_statement_jwt;
+    $reg_entity_config_jwt = $good;
+    $reg_sub_statement_jwt = $good_sub;
+    ok( lazyRP($reg_entity_id)->{confKey}, 'control: resolved' );
+
+    # Saved since the last reload, or in use with the expanded value: these
+    # sources differ
+    for my $value (
+        '%SERVERENV:FEDRP%',             '%MYMOD:entity%',
+        'https://%SERVERENV:FEDHOST%',   '%SERVERENV:FEDUNSET%',
+        'https://%SERVERENV:FEDUNSET%/', '%MYMOD:unset%'
+      )
+    {
+        for my $field (qw(ClientID FederationEntityId)) {
+            my %byhand = (
+                oidcRPMetaDataOptionsClientID => 'byhand',
+                "oidcRPMetaDataOptions$field" => $value,
+                oidcRPMetaDataOptionsRule     => '0',
+            );
+            saveRP( 'byhand', {%byhand} );
+            $refused->("$field=$value");
+            next if $value =~ /unset/i;
+
+            my %expanded =
+              ( %byhand, "oidcRPMetaDataOptions$field" => $reg_entity_id );
+            {
+                local $plugin->conf->{oidcRPMetaDataOptions}->{byhand} =
+                  {%expanded};
+                $refused->("$field=$value, in use");
+            }
+            local $oidc->rpOptions->{byhand} = {%expanded};
+            $refused->("$field=$value, loaded");
+        }
+    }
+
+    # An other entity, whose placeholder is known, changes nothing
+    $ENV{FEDRP} = 'https://other.example.com';
+    saveRP(
+        'byhand',
+        {
+            oidcRPMetaDataOptionsClientID   => '%SERVERENV:FEDRP%',
+            oidcRPMetaDataOptionsActivation => '%SERVERENV:FEDUNSET%',
+        }
+    );
+    ok( lazyRP($reg_entity_id)->{confKey}, 'other entity: resolved' );
+    is( registerRP($reg_entity_id)->[0], 201, 'other entity: registered' );
+    saveRP( 'byhand', undef );
+
+    # The client_id given to this RP by the administrator
+    {
+        my $opts = savedConf()->{oidcRPMetaDataOptions}->{$key};
+        saveRP( $key,
+            { %$opts, oidcRPMetaDataOptionsClientID => '%SERVERENV:FEDRP%' } );
+        my $num = savedConf()->{cfgNum};
+        my $res = registerRP($reg_entity_id);
+        isnt( $res->[0], 201, 'its client_id is a placeholder: refused' );
+        unlike( join( '', @{ $res->[2] } ), qr/FEDRP/, 'which is not told' );
+        is( savedConf()->{cfgNum}, $num, 'nothing saved' );
+        saveRP( $key, $opts );
+    }
+
+    # Activation too
+    for my $value (qw(%SERVERENV:FEDOFF% %SERVERENV:FEDUNSET%)) {
+        my $opts = savedConf()->{oidcRPMetaDataOptions}->{$key};
+        saveRP( $key,
+            { %$opts, oidcRPMetaDataOptionsActivation => $value } );
+        is( registerRP($reg_entity_id)->[0], 400, "Activation=$value" );
+        ok( !lazyRP($reg_entity_id)->{confKey}, 'lazy too' );
+    }
+    saveRP( $key, undef );
+    is( registerRP($reg_entity_id)->[0], 201, 'registered again' );
+
+    $reg_entity_config_jwt = $jwt;
+    $reg_sub_statement_jwt = $jwt_sub;
+    $oidc->rpOptions( \%saved );
+};
+
+subtest 'a lack of slot does not disconnect a resolved RP' => sub {
+    my $oidc  = $plugin->oidc;
+    my $id    = $rp_entity_id;
+    my $good  = $rp_entity_config_jwt;
+    my $reset = sub {
+        delete $oidc->$_->{$id}
+          for qw(config_is_loaded config_expires_at config_info);
+    };
+    my $later = sub { $oidc->config_expires_at->{$id} = time - 1 };
+    my @slots;
+    my $busy = sub {
+        while ( my $slot = $plugin->_resolutionSlot ) { push @slots, $slot }
+    };
+
+    $reset->();
+    $busy->();
+    ok( !$oidc->getRP($id), 'new RP: refused' );
+    @slots = ();
+    $later->();
+    my $key = $oidc->getRP($id);
+    ok( $key, 'resolved' );
+    my $options = { %{ $oidc->rpOptions->{$key} } };
+
+    $busy->();
+    $later->();
+    is( $oidc->getRP($id), $key, 'after its hour: kept' );
+    is_deeply( $oidc->rpOptions->{$key}, $options, 'with the same options' );
+    cmp_ok( $oidc->config_expires_at->{$id}, '<=', time + 60, 'for a while' );
+    $later->();
+    is( $oidc->getRP($id), $key, 'and again' );
+    cmp_ok( $plugin->_resolvedRPs->{$id}->{expire},
+        '<=', time + 3600 + 900, 'the limit does not move' );
+
+    {
+        local $plugin->conf->{oidcRPMetaDataOptions}->{byhand} = {
+            oidcRPMetaDataOptionsClientID           => 'byhand',
+            oidcRPMetaDataOptionsFederationEntityId => $id,
+          };
+        my $saved = { %{ $plugin->_resolvedRPs->{$id} } };
+        $later->();
+        ok( !$oidc->getRP($id), 'declared by an RP: refused' );
+        $plugin->_resolvedRPs->{$id} = $saved;
+    }
+    $plugin->_resolvedRPs->{$id}->{expire} = time - 1;
+    $later->();
+    ok( !$oidc->getRP($id), 'limit reached: refused' );
+
+    @slots = ();
+    $later->();
+    ok( $oidc->getRP($id), 'free slot: resolved' );
+
+    # A failure is an answer
+    $rp_entity_config_jwt = 'broken';
+    $later->();
+    ok( !$oidc->getRP($id), 'failed resolution: refused' );
+    $busy->();
+    $later->();
+    ok( !$oidc->getRP($id), 'and forgotten' );
+    @slots = ();
+
+    # Never beyond the statements
+    $rp_entity_config_jwt =
+      signedBy( { %$rp_entity_config_payload, exp => time + 100 }, 'rp' );
+    $later->();
+    ok( $oidc->getRP($id), 'short statement' );
+    cmp_ok( $plugin->_resolvedRPs->{$id}->{expire},
+        '<=', time + 100, 'limited by its end' );
+    cmp_ok( $oidc->config_expires_at->{$id},
+        '<=', time + 100, 'not kept for one hour' );
+
+    # Still accepted, to allow for clocks that differ
+    $rp_entity_config_jwt =
+      signedBy( { %$rp_entity_config_payload, exp => time - 5 }, 'rp' );
+    is( lazyRP($id)->{ttl}, 1, 'statement just expired' );
+
+    $rp_entity_config_jwt = $good;
+    $reset->();
+};
+
+subtest 'a failed resolution is not final for the core' => sub {
+    my $oidc = $plugin->oidc;
+    my $id   = 'https://rp-fed.example.com';
+    delete $oidc->$_->{$id}
+      for qw(config_is_loaded config_expires_at config_info);
+
+    my $good = $rp_entity_config_jwt;
+    $rp_entity_config_jwt = 'broken';
+    ok( !$oidc->getRP($id), 'not resolved' );
+    ok( $oidc->config_expires_at->{$id}, 'only for a while' );
+    $rp_entity_config_jwt = $good;
+    $oidc->config_expires_at->{$id} = time - 1;
+    ok( $oidc->getRP($id), 'resolved later' );
+
+    # An RP that leaves the federation
+    $oidc->config_expires_at->{$id} = time - 1;
+    $rp_entity_config_jwt = 'broken';
+    ok( !$oidc->getRP($id), 'not resolved any more' );
+    $oidc->config_expires_at->{$id} = time + 60;
+    ok( !$oidc->getRP($id), 'and the old answer does not come back' );
+    $rp_entity_config_jwt = $good;
+    delete $oidc->$_->{$id}
+      for qw(config_is_loaded config_expires_at config_info);
+};
+
+subtest 'one redirect URI stays one redirect URI' => sub {
+    my $saved     = $rp_entity_config_jwt;
+    my $saved_sub = $ta_sub_statement_jwt;
+    my $reg       = $reg_entity_config_jwt;
+    my $reg_sub   = $reg_sub_statement_jwt;
+    $ta_sub_statement_jwt  = bareStatement($ta_sub_statement_payload);
+    $reg_sub_statement_jwt = bareStatement($reg_sub_statement_payload);
+
+    for my $sep ( ' ', "\t", "\n", "\r", "\f", "\x{0b}", "\x{85}", "\x{a0}",
+        "\x{2003}", "\x{2028}", "\0", "\x7f" )
+    {
+        my $name = sprintf '%04x', ord $sep;
+        for my $uri (
+            "https://rp-fed.example.com/cb${sep}javascript:alert(1)",
+            "https://rp-fed.example.com/cb${sep}http://evil.example/cb",
+            "${sep}https://rp-fed.example.com/cb",
+            "https://rp-fed.example.com/cb$sep",
+          )
+        {
+            my %uris = ( redirect_uris => [$uri] );
+            $rp_entity_config_jwt =
+              leafMetadata( $rp_entity_config_payload, 'rp', %uris );
+            ok( !lazyRP($rp_entity_id)->{confKey}, "lazy: $name" );
+            $reg_entity_config_jwt =
+              leafMetadata( $reg_entity_config_payload, 'reg', %uris );
+            my $req = bless { data => {} }, 't::FedRequest';
+            isnt(
+                $plugin->federationRegistrationCheck(
+                    $req,
+                    {
+                        trust_chain                => 1,
+                        client_id                  => $reg_entity_id,
+                        token_endpoint_auth_method => 'private_key_jwt',
+                    }
+                ),
+                0,
+                "registration: $name"
+            );
+        }
+    }
+    $rp_entity_config_jwt = leafMetadata(
+        $rp_entity_config_payload,
+        'rp',
+        redirect_uris => [
+            'https://rp-fed.example.com/cb', 'http://127.0.0.1:8080/cb'
+        ]
+    );
+    is(
+        lazyRP($rp_entity_id)->{options}->{oidcRPMetaDataOptionsRedirectUris},
+        'https://rp-fed.example.com/cb http://127.0.0.1:8080/cb',
+        'several usual URIs'
+    );
+
+    $rp_entity_config_jwt  = $saved;
+    $ta_sub_statement_jwt  = $saved_sub;
+    $reg_entity_config_jwt = $reg;
+    $reg_sub_statement_jwt = $reg_sub;
+};
+
+subtest 'the superior decides on the metadata it states' => sub {
+    my $saved     = $rp_entity_config_jwt;
+    my $saved_sub = $ta_sub_statement_jwt;
+    $rp_entity_config_jwt = leafMetadata(
+        $rp_entity_config_payload, 'rp',
+        redirect_uris => ['https://other.example.com/cb'],
+        client_name   => 'Leaf name'
+    );
+    my $state = sub {
+        my ( $metadata, %more ) = @_;
+        $ta_sub_statement_jwt = bareStatement( $ta_sub_statement_payload,
+            metadata => $metadata, %more );
+        return lazyRP($rp_entity_id)->{options} || {};
+    };
+    my $uris = { redirect_uris => ['https://rp-fed.example.com/stated'] };
+    my $options = $state->( { openid_relying_party => $uris } );
+    is( $options->{oidcRPMetaDataOptionsRedirectUris},
+        'https://rp-fed.example.com/stated', 'stated by the superior' );
+    is( $options->{oidcRPMetaDataOptionsDisplayName},
+        'Leaf name', 'not stated: value of the leaf' );
+    $options = $state->(
+        { openid_relying_party => { client_name => 'Stated' } },
+        metadata_policy => {
+            openid_relying_party => { client_name => { one_of => ['Stated'] } }
+        }
+    );
+    is( $options->{oidcRPMetaDataOptionsDisplayName},
+        'Stated', 'the policy applies to the stated value' );
+    is_deeply( $state->( { federation_entity => {} } )
+          ->{oidcRPMetaDataOptionsRedirectUris},
+        'https://other.example.com/cb', 'other entity type: no effect' );
+    is_deeply( $state->('abc'), {}, 'not an object: refused' );
+    is_deeply( $state->( { openid_relying_party => ['abc'] } ),
+        {}, 'type which is not an object: refused' );
+
+    $rp_entity_config_jwt = $saved;
+    $ta_sub_statement_jwt = $saved_sub;
+};
+
+subtest 'the displayed name holds no markup' => sub {
+    my $saved     = $rp_entity_config_jwt;
+    my $saved_sub = $ta_sub_statement_jwt;
+    my $reg       = $reg_entity_config_jwt;
+    my $reg_sub   = $reg_sub_statement_jwt;
+    $ta_sub_statement_jwt  = bareStatement($ta_sub_statement_payload);
+    $reg_sub_statement_jwt = bareStatement($reg_sub_statement_payload);
+    my $key = $plugin->_federationConfKey($reg_entity_id);
+
+    for my $case (
+        [ 'x"><b>y</b>',         'x b y /b' ],
+        [ '&lt;b&gt;',           'lt;b gt;' ],
+        [ "a\nb\0c\x{202e}d",    'a b c d' ],
+        [ '<>',                  undef ],
+        [ "L'\x{c0}ge, Inc. (2)", "L'\x{c0}ge, Inc. (2)" ],
+        [ "\x{65e5}\x{672c}",    "\x{65e5}\x{672c}" ],
+      )
+    {
+        my ( $name, $expected ) = @$case;
+        my $label = to_json( [$name], { ascii => 1 } );
+        $rp_entity_config_jwt = leafMetadata( $rp_entity_config_payload, 'rp',
+            client_name => $name );
+        is( lazyRP($rp_entity_id)->{options}->{oidcRPMetaDataOptionsDisplayName},
+            $expected // $rp_entity_id, "lazy: $label" );
+
+        # LLNG < 3.0 fails to answer to a registration with these names
+        next if ( $expected // '' ) =~ /[^\x00-\xff]/;
+
+        $reg_entity_config_jwt =
+          leafMetadata( $reg_entity_config_payload, 'reg',
+            client_name => $name );
+        my $res = registerRP($reg_entity_id);
+        is( $res->[0], 201, 'registered' );
+        my $shown = savedConf()->{oidcRPMetaDataOptions}->{$key}
+          ->{oidcRPMetaDataOptionsDisplayName};
+        is( $shown, $expected // $reg_entity_id, "registration: $label" );
+    }
+
+    # The path of the entity ID is chosen by the RP too
+    unlike( $plugin->_displayName( undef, 'https://a.example/"><b>' ),
+        qr/[<>"]/, 'entity ID' );
+    is( $plugin->_displayName( '<', '>' ), 'Federated RP', 'nothing left' );
+
+    # Placeholders are expanded when the configuration is loaded
+    $reg_entity_config_jwt = leafMetadata( $reg_entity_config_payload, 'reg',
+        access_token_signed_response_alg => '%SERVERENV:PATH%' );
+    is( registerRP($reg_entity_id)->[0], 400, 'placeholder refused' );
+
+    $rp_entity_config_jwt  = $saved;
+    $ta_sub_statement_jwt  = $saved_sub;
+    $reg_entity_config_jwt = $reg;
+    $reg_sub_statement_jwt = $reg_sub;
+};
+
+subtest 'only the subordinates are published' => sub {
+    my $fetch = sub {
+        my $res = $op->_get( '/oauth2/federation_fetch',
+            query => buildForm( { sub => $_[0] } ) );
+        return $res->[0];
+    };
+    is( $fetch->('https://rp.example.com'), 200, 'declared entity ID' );
+    is( $fetch->('rpid'), 404, 'client_id of an RP: unknown' );
+
+    # An RP resolved by its own chain belongs to the superior that vouches for it
+    my $config = lazyRP($rp_entity_id);
+    ok( $plugin->oidc->load_rp(%$config), 'RP loaded by the core' );
+    is( $fetch->($rp_entity_id), 404, 'RP resolved on the fly: unknown' );
+    my $list =
+      from_json( $op->_get('/oauth2/federation_list')->[2]->[0] );
+    ok( !( grep { $_ eq $rp_entity_id } @$list ), 'and not listed' );
+    delete $plugin->oidc->rpOptions->{ $config->{confKey} };
 };
 
 clean_sessions();

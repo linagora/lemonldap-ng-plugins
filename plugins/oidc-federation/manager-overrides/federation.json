@@ -56,6 +56,11 @@
       "default": 60,
       "documentation": "Seconds to cache trust chain resolutions, including negative results (0 disables)"
     },
+    "oidcFederationMaxResolutions": {
+      "type": "int",
+      "default": 2,
+      "documentation": "How many trust chain resolutions may run at the same time on one host (0 uses the default)"
+    },
     "oidcRPMetaDataOptionsFederationEntityId": {
       "type": "text",
       "documentation": "OpenID Federation entity identifier for this RP"
@@ -77,7 +82,8 @@
         "oidcFederationFetchTimeout",
         "oidcFederationResolutionTimeout",
         "oidcFederationAllowPrivateHosts",
-        "oidcFederationCacheTTL"
+        "oidcFederationCacheTTL",
+        "oidcFederationMaxResolutions"
       ]
     }
   ],
@@ -156,6 +162,12 @@
       "fr": "Durée du cache des chaînes de confiance (secondes)",
       "es": "TTL de la caché de cadenas de confianza (segundos)",
       "it": "TTL della cache delle catene di fiducia (secondi)"
+    },
+    "oidcFederationMaxResolutions": {
+      "en": "Simultaneous trust chain resolutions",
+      "fr": "Résolutions simultanées de chaînes de confiance",
+      "es": "Resoluciones simultáneas de cadenas de confianza",
+      "it": "Risoluzioni simultanee di catene di fiducia"
     },
     "oidcRPMetaDataOptionsFederationEntityId": {
       "en": "Federation entity ID",

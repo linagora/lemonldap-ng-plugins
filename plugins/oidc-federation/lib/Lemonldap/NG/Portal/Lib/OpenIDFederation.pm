@@ -3,6 +3,8 @@ package Lemonldap::NG::Portal::Lib::OpenIDFederation;
 use strict;
 use Mouse::Role;
 use Crypt::JWT qw(encode_jwt decode_jwt);
+use Fcntl      qw(:DEFAULT :flock);
+use File::Spec;
 use JSON       qw(from_json to_json);
 use MIME::Base64 qw(decode_base64url);
 use URI;
@@ -18,7 +20,18 @@ use constant MAX_AUTHORITY_HINTS => 5;
 use constant MAX_FETCHES         => 20;
 use constant MAX_RESPONSE_SIZE   => 512 * 1024;
 
+# How many resolutions may run at the same time on this host
+use constant DEFAULT_MAX_RESOLUTIONS => 2;
+
+# Metadata policy operators of OpenID Federation 1.0
+use constant POLICY_OPERATORS =>
+  qw(value add default one_of subset_of superset_of essential);
+
 has _chainCache => ( is => 'rw', default => sub { {} } );
+
+# True when the last call to resolveTrustChain was refused for lack of a slot:
+# nothing is known then about the entity
+has _noSlot => ( is => 'rw', default => 0 );
 
 has ua => (
     is      => 'rw',
@@ -227,6 +240,65 @@ sub _fetchJwt {
     return $body;
 }
 
+# Keep a cache bounded without letting new entries flush it.
+# @param $cache HashRef of { expire => time, ... }
+sub _trimCache {
+    my ( $self, $cache ) = @_;
+    my $drop = keys(%$cache) - 1000;
+    return if $drop <= 0;
+    my @oldest =
+      sort { $cache->{$a}{expire} <=> $cache->{$b}{expire} } keys %$cache;
+    delete @$cache{ @oldest[ 0 .. $drop - 1 ] };
+    return;
+}
+
+# Private directory for the lock files, shared by the processes of the portal
+sub _lockDir {
+    my ($self) = @_;
+    my $opts = $self->conf->{localSessionStorageOptions};
+    my $root = ref $opts eq 'HASH' ? $opts->{cache_root} : undef;
+    $root = File::Spec->tmpdir
+      unless defined $root and length $root and -d $root and -w _;
+    my $dir = File::Spec->catdir( $root, "oidc-federation-$>" );
+    mkdir $dir, 0700;
+
+    # In a shared directory, another user may have created it
+    my @stat = lstat $dir;
+    return unless @stat and -d _ and $stat[4] == $> and !( $stat[2] & 022 );
+    return $dir;
+}
+
+# A resolution keeps its process busy with requests chosen by an anonymous
+# caller, and the portal only has a few processes: bound how many are used at
+# the same time, whatever the number of callers. The kernel releases the lock
+# when the file is closed, even if the process dies.
+# @return a file handle to keep during the resolution, or undef
+sub _resolutionSlot {
+    my ($self) = @_;
+    my $max = $self->conf->{oidcFederationMaxResolutions} // '';
+    $max = DEFAULT_MAX_RESOLUTIONS unless $max =~ /\A0*[1-9][0-9]*\z/;
+
+    my $dir = $self->_lockDir;
+    unless ($dir) {
+        $self->logger->error( 'Trust chain resolution refused: no private '
+              . 'directory for the locks, check localSessionStorageOptions' );
+        return;
+    }
+    for my $i ( 1 .. $max ) {
+        my $file = File::Spec->catfile( $dir, "resolution-$i.lock" );
+        unless ( sysopen my $fh, $file, O_RDWR | O_CREAT | O_NOFOLLOW, 0600 ) {
+            $self->logger->error("Unable to open $file: $!");
+        }
+        elsif ( flock $fh, LOCK_EX | LOCK_NB ) {
+            return $fh;
+        }
+    }
+    $self->_noSlot(1);
+    $self->logger->warn(
+        'Trust chain resolution refused: too many resolutions are running');
+    return;
+}
+
 sub _fetchEntityConfigurationJwt {
     my ( $self, $entity_id, $budget ) = @_;
     return unless $self->isSecureUrl($entity_id);
@@ -316,7 +388,78 @@ sub _statementValid {
           || $iat - $skew > $now;
     }
 
+    # Both claims list what the reader must understand or else refuse the
+    # statement. This plugin knows no additional claim, and only the standard
+    # policy operators.
+    return 0 if exists $statement->{crit};
+    if ( exists $statement->{metadata_policy_crit} ) {
+        my $crit = $statement->{metadata_policy_crit};
+        return 0 unless ref $crit eq 'ARRAY';
+        my %known = map { $_ => 1 } POLICY_OPERATORS;
+        return 0 if grep { !defined $_ or ref $_ or !$known{$_} } @$crit;
+    }
+
     return 1;
+}
+
+# Check the constraints that a Subordinate Statement sets on the entities below
+# its issuer (OpenID Federation 1.0, "Constraints"). allowed_entity_types is
+# applied with the metadata.
+# @param statement decoded Subordinate Statement
+# @param path entity IDs from the leaf to the subject of the statement
+sub _constraintsRespected {
+    my ( $self, $statement, $path ) = @_;
+    return 1 unless exists $statement->{constraints};
+    my $constraints = $statement->{constraints};
+    return 0 unless ref $constraints eq 'HASH';
+
+    # Number of intermediates between the issuer and the leaf
+    if ( exists $constraints->{max_path_length} ) {
+        my $max = $constraints->{max_path_length};
+        return 0 unless defined $max and !ref $max and $max =~ /\A[0-9]+\z/;
+        return 0 if @$path - 1 > $max;
+    }
+
+    if ( exists $constraints->{naming_constraints} ) {
+        my $naming = $constraints->{naming_constraints};
+        return 0 unless ref $naming eq 'HASH';
+        my %names;
+        for my $list (qw(permitted excluded)) {
+            next unless exists $naming->{$list};
+            $names{$list} = $naming->{$list};
+            return 0 unless ref $names{$list} eq 'ARRAY';
+            return 0
+              if grep { !defined $_ or ref $_ or !length $_ }
+              @{ $names{$list} };
+        }
+        for my $id (@$path) {
+            return 0 if grep { $self->_hostMatches( $id, $_ ) }
+              @{ $names{excluded} || [] };
+            return 0
+              if $names{permitted}
+              and !grep { $self->_hostMatches( $id, $_ ) }
+              @{ $names{permitted} };
+        }
+    }
+
+    if ( exists $constraints->{allowed_entity_types} ) {
+        my $types = $constraints->{allowed_entity_types};
+        return 0 unless ref $types eq 'ARRAY';
+        return 0 if grep { !defined $_ or ref $_ } @$types;
+    }
+    return 1;
+}
+
+# RFC 5280, 4.2.1.10, for URIs: a name is a host, or, with a leading dot, any
+# host below this domain but not the domain itself.
+sub _hostMatches {
+    my ( $self, $entity_id, $name ) = @_;
+    my $host = lc URI->new($entity_id)->host;
+    $name = lc $name;
+    s/\.\z// for $host, $name;
+    return $host eq $name unless $name =~ /\A\./;
+    return length $host > length $name
+      && substr( $host, -length $name ) eq $name;
 }
 
 # Resolve a trust chain from a leaf entity to a trust anchor
@@ -326,6 +469,7 @@ sub _statementValid {
 # @return ArrayRef of Entity Statement payloads (leaf to anchor), or undef
 sub resolveTrustChain {
     my ( $self, $entity_id, $trust_anchors, $max_depth ) = @_;
+    $self->_noSlot(0);
 
     my $ttl = $self->conf->{oidcFederationCacheTTL} // 60;
     if ( $ttl > 0 ) {
@@ -335,8 +479,24 @@ sub resolveTrustChain {
         return $cached->{chain} if $cached && time < $cached->{expire};
     }
 
-    my $chain =
-      $self->_resolveTrustChain( $entity_id, $trust_anchors, $max_depth );
+    # Nothing to look for: do not send any request
+    return unless ref $trust_anchors eq 'HASH' and %$trust_anchors;
+    return unless $self->isSecureUrl($entity_id);
+
+    # Not cached: the next attempt may find a free slot
+    my $slot = $self->_resolutionSlot or return;
+    my $chain;
+    my $done = eval {
+        $chain =
+          $self->_resolveTrustChain( $entity_id, $trust_anchors, $max_depth );
+        1;
+    };
+    my $error = $@;
+
+    # Closing the file is not enough if a child process has inherited it
+    flock $slot, LOCK_UN;
+    close $slot;
+    die $error unless $done;
 
     if ( $ttl > 0 ) {
         my $expire = time + $ttl;
@@ -351,14 +511,7 @@ sub resolveTrustChain {
         my $cache = $self->_chainCache;
         $cache->{$entity_id} = { expire => $expire, chain => $chain };
 
-        # Keep the cache bounded without letting new entries flush it.
-        if ( keys %$cache > 1000 ) {
-            my @oldest =
-              sort { $cache->{$a}{expire} <=> $cache->{$b}{expire} }
-              keys %$cache;
-            my $drop = @oldest - 1000;
-            delete @$cache{ @oldest[ 0 .. $drop - 1 ] } if $drop > 0;
-        }
+        $self->_trimCache($cache);
     }
 
     return $chain;
@@ -435,7 +588,7 @@ sub _resolveTrustChain {
     for my $superior_id ( $self->_candidateHints($authority_hints) ) {
         my $chain = $self->_walkTrustChain(
             $entity_id,    $leaf_jwt, $superior_id,
-            $trust_anchors, $max_depth - 1, $budget
+            $trust_anchors, $max_depth - 1, $budget, [$entity_id]
         );
         return $chain if $chain;
     }
@@ -447,12 +600,14 @@ sub _resolveTrustChain {
     return;
 }
 
+# @param path entity IDs from the leaf to the subject, included
 sub _walkTrustChain {
     my ( $self, $subject_id, $subject_jwt, $superior_id, $trust_anchors,
-        $depth, $budget )
+        $depth, $budget, $path )
       = @_;
 
     return if $depth <= 0;
+    return if grep { $_ eq $superior_id } @$path;    # loop
     return unless $self->isSecureUrl($superior_id);
     my $subject  = $self->_logExcerpt($subject_id);
     my $superior = $self->_logExcerpt($superior_id);
@@ -518,6 +673,13 @@ sub _walkTrustChain {
         return;
     }
 
+    unless ( $self->_constraintsRespected( $sub_statement, $path ) ) {
+        $self->logger->error(
+"Trust chain resolution failed: constraints set by $superior on $subject are not respected"
+        );
+        return;
+    }
+
     # The superior vouches for the subject's keys: verify the subject's Entity
     # Configuration against them.
     my $vouched = $sub_statement->{jwks};
@@ -551,7 +713,8 @@ sub _walkTrustChain {
         for my $next_superior_id ( $self->_candidateHints($superior_hints) ) {
             my $upper_chain = $self->_walkTrustChain(
                 $superior_id,   $superior_jwt, $next_superior_id,
-                $trust_anchors, $depth - 1,    $budget
+                $trust_anchors, $depth - 1,    $budget,
+                [ @$path, $superior_id ]
             );
             if ($upper_chain) {
 
@@ -564,9 +727,10 @@ sub _walkTrustChain {
     return;
 }
 
-# Apply metadata policies from a trust chain
+# Compute the metadata of the leaf from a trust chain
 # The chain is ordered: leaf, subordinate statements..., trust anchor
-# Each subordinate statement may contain metadata_policy
+# The metadata stated by the immediate superior win over those of the leaf,
+# then each subordinate statement may contain metadata_policy
 # @param chain ArrayRef of entity statement payloads
 # @param entity_type e.g. 'openid_relying_party', 'openid_provider'
 # @return HashRef final metadata after policy application, or undef
@@ -588,10 +752,35 @@ sub applyMetadataPolicy {
     # Deep copy to avoid modifying original
     $metadata = from_json( to_json($metadata) );
 
+    # The immediate superior may state metadata of its subordinate: they replace
+    # the ones of the leaf, before any policy.
+    my $superior = $chain->[1];
+    if ( ref $superior eq 'HASH' and exists $superior->{metadata} ) {
+        my $stated = $superior->{metadata};
+        return unless ref $stated eq 'HASH';
+        if ( exists $stated->{$entity_type} ) {
+            return unless ref $stated->{$entity_type} eq 'HASH';
+            $stated = from_json( to_json( $stated->{$entity_type} ) );
+            $metadata = { %$metadata, %$stated };
+        }
+    }
+
     # Apply policies from each statement in the chain (skip leaf at index 0)
     for my $i ( 1 .. $#$chain ) {
         my $statement = $chain->[$i];
         next unless ref $statement eq 'HASH';
+
+        # Only defined for Subordinate Statements, not for the last statement
+        # which is the Entity Configuration of the anchor
+        if ( $i < $#$chain and ref $statement->{constraints} eq 'HASH' ) {
+            my $types = $statement->{constraints}->{allowed_entity_types};
+            if ( $types and !grep { $_ eq $entity_type } @$types ) {
+                $self->logger->error(
+                    "Entity type $entity_type is not allowed by "
+                      . $self->_logExcerpt( $statement->{iss} ) );
+                return;
+            }
+        }
         next unless exists $statement->{metadata_policy};
         my $statements = $statement->{metadata_policy};
         return unless ref $statements eq 'HASH';
@@ -613,8 +802,11 @@ sub _applyPolicy {
 
     for my $claim ( keys %$policy ) {
         my $operators = $policy->{$claim};
-        next unless ref($operators) eq 'HASH';
-        my $name = $self->_logExcerpt($claim);
+        my $name      = $self->_logExcerpt($claim);
+        unless ( ref $operators eq 'HASH' ) {
+            $self->logger->error("Policy for $name must be an object");
+            return;
+        }
 
         # Operators taking a list of values must actually hold one; refusing
         # the whole policy is safer than dereferencing a scalar.
@@ -632,9 +824,27 @@ sub _applyPolicy {
             }
         }
 
-        # 'value' operator: override the claim value
+        # The order below is the one of the specification.
+
+        # 'value' operator: override the claim value, null removes the claim
         if ( exists $operators->{value} ) {
-            $metadata->{$claim} = $operators->{value};
+            if ( defined $operators->{value} ) {
+                $metadata->{$claim} = $operators->{value};
+            }
+            else {
+                delete $metadata->{$claim};
+            }
+        }
+
+        # 'add' operator: add values to an array claim, created if needed
+        if ( exists $operators->{add} ) {
+            my $values =
+              exists $metadata->{$claim} ? $metadata->{$claim} : [];
+            if ( ref $values eq 'ARRAY' ) {
+                my %has = map { $_ => 1 } @$values;
+                $metadata->{$claim} =
+                  [ @$values, grep { !$has{$_}++ } @{ $operators->{add} } ];
+            }
         }
 
         # 'default' operator: set if not present
@@ -681,16 +891,6 @@ sub _applyPolicy {
             }
         }
 
-        # 'add' operator: add values to an array claim
-        if ( exists $operators->{add} && exists $metadata->{$claim} ) {
-            if ( ref( $metadata->{$claim} ) eq 'ARRAY' ) {
-                my %has = map { $_ => 1 } @{ $metadata->{$claim} };
-                for my $val ( @{ $operators->{add} } ) {
-                    push @{ $metadata->{$claim} }, $val unless $has{$val};
-                }
-            }
-        }
-
         # 'essential' operator: claim must be present
         if ( $operators->{essential} && !exists $metadata->{$claim} ) {
             $self->logger->error(
@@ -705,12 +905,14 @@ sub _applyPolicy {
 # Crypt::JWT inflates the payload of a JWS whose header has "zip", even with
 # ignore_signature, and without limit before 0.038. No statement needs it. The
 # JSON serialization, also known to Crypt::JWT, is refused: only the compact
-# one is defined for statements, and its header is the one checked here.
+# one is defined for statements, and its header is the one checked here. No
+# extension of "crit" is supported (RFC 7515, 4.1.11).
 sub _isPlainJws {
     my ( $self, $jwt ) = @_;
     my ($part) = $jwt =~ /\A([\w-]+)\.[\w-]*\.[\w-]*\z/a or return 0;
     my $header = eval { JSON::decode_json( decode_base64url($part) ) };
-    return ( ref $header eq 'HASH' and !exists $header->{zip} ) ? 1 : 0;
+    return 0 unless ref $header eq 'HASH';
+    return ( exists $header->{zip} or exists $header->{crit} ) ? 0 : 1;
 }
 
 # Decode and optionally verify an entity statement JWT
@@ -727,7 +929,8 @@ sub _decodeEntityStatement {
     return unless length $jwt_string;
 
     unless ( $self->_isPlainJws($jwt_string) ) {
-        $self->logger->error('Entity Statement is compressed or malformed');
+        $self->logger->error( 'Entity Statement is compressed, malformed or '
+              . 'has critical headers' );
         return;
     }
 

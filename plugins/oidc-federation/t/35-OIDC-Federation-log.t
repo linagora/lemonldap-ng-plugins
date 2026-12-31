@@ -45,7 +45,7 @@ require Lemonldap::NG::Portal::Plugins::OpenIDFederation;
         return $self->_resolveTrustChain(@_);
     }
 }
-my $fed  = bless {}, 'T::Federation';
+my $fed  = bless { _resolvedRPs => {} }, 'T::Federation';
 my $evil = "x\nforged\r\e[31m\x{7f}\x{85}é" . 'A' x 1000;
 
 # $count: how many lines must hold the text of the attacker
