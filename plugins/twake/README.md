@@ -13,7 +13,7 @@ This plugin provides Twake integration for LemonLDAP::NG.
 
 - LemonLDAP::NG >= 2.0.0
 - LDAP backend configured for applicative accounts
-- `String::Random` Perl module
+- `Crypt::URandom` and `String::Random` Perl modules
 
 ## Installation
 

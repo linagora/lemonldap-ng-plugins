@@ -7,10 +7,12 @@
   "license": "GPL-2.0",
   "llng_compat": ">=2.0.0",
   "perl_requires": {
+    "Crypt::URandom": "0",
     "String::Random": "0",
     "Digest::SHA": "0",
     "MIME::Base64": "0"
   },
+  "build_depends": ["libcrypt-urandom-perl"],
   "customPlugins": "::Plugins::TwakeWellknown, ::Plugins::TwakeAppAccounts",
   "tags": [
     "twake",
