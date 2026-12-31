@@ -23,7 +23,7 @@ See also:
 
 ## Lemonldap::NG plugins
 
-These plugins target LemonLDAP::NG ≥ 2.23.2 and are packaged for [`lemonldap-ng-store`](https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng/-/issues/3580) _(bundled with LLNG ≥ 2.25.0; for LLNG 2.23.x install the [`linagora-lemonldap-ng-store`](#installation-with-debian-packages) backport built from the [`store/`](store) directory of this repository)_ and published as a [store](https://linagora.github.io/lemonldap-ng-plugins/). They are also available as [Debian packages](#installation-with-debian-packages).
+These plugins target LemonLDAP::NG ≥ 2.24.0 (some also run on older versions, see `llng_compat` in their `plugin.json`) and are packaged for [`lemonldap-ng-store`](https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng/-/issues/3580) _(bundled with LLNG ≥ 2.25.0; for older versions install the [`linagora-lemonldap-ng-store`](#installation-with-debian-packages) backport built from the [`store/`](store) directory of this repository)_ and published as a [store](https://linagora.github.io/lemonldap-ng-plugins/). They are also available as [Debian packages](#installation-with-debian-packages).
 
 ### Installation with `lemonldap-ng-store`
 

@@ -25,7 +25,7 @@ standardized JSON endpoint.
 
 ## Requirements
 
-- LemonLDAP::NG >= 2.23.2 (requires the `oidcGotRegistrationRequest` hook)
+- LemonLDAP::NG >= 2.24.0 (requires the `oidcGotRegistrationRequest` hook)
 
 ## Installation
 

@@ -74,7 +74,7 @@ Two limits come from the core:
 
 ## Requirements
 
-- LemonLDAP::NG >= 2.23.2
+- LemonLDAP::NG >= 2.24.0
 - Perl module `LWPx::ParanoidAgent` (Debian package
   `liblwpx-paranoidagent-perl`)
 

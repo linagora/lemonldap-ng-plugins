@@ -122,7 +122,7 @@ covered. A client cannot read or revoke a grant that doesn't belong to it
 
 ## Installation
 
-With `lemonldap-ng-store` (LLNG ≥ 2.23.2):
+With `lemonldap-ng-store` (LLNG ≥ 2.24.0):
 
 ```bash
 sudo lemonldap-ng-store install oidc-grant-management
