@@ -217,6 +217,11 @@ sub _sendAudio {
         return $self->p->sendError( $req, 'Missing token', 400 );
     }
 
+    unless ( _isTokenId($ottToken) ) {
+        $self->logger->warn('CaptchEtat: malformed token');
+        return $self->p->sendError( $req, 'Invalid token', 400 );
+    }
+
     # Peek at OTT without consuming it
     my $s = $self->ott->getToken( $ottToken, 1 );
     unless ( $s and $s->{captchaId} ) {
@@ -295,12 +300,24 @@ sub _get_captcha_html {
     return $html;
 }
 
+# The token comes from an anonymous client and is written in the logs, here and
+# by OneTimeToken: refuse anything that can't be a token id, in particular a
+# value holding a line break, which would forge a log line.
+sub _isTokenId {
+    my ($id) = @_;
+    return $id =~ /\A[A-Za-z0-9_.-]{1,128}\z/ ? 1 : 0;
+}
+
 sub check_captcha {
     my ( $self, $req ) = @_;
 
     my $ottToken = $req->param('token');
     unless ($ottToken) {
         $self->logger->warn('CaptchEtat: no token provided');
+        return 0;
+    }
+    unless ( _isTokenId($ottToken) ) {
+        $self->logger->warn('CaptchEtat: malformed token');
         return 0;
     }
 

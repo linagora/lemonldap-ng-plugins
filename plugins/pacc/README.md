@@ -116,7 +116,8 @@ curl https://auth.example.com/.well-known/pacc.json
   URL: a native app does not need them, the portal requests the first three
   itself (an anonymous client could make it reach internal hosts, LLNG issue
   #3838), and the last two are inserted in portal pages without escaping
-  before LLNG 2.24 (LLNG issue #3827)
+  before LLNG 2.24 (LLNG issue #3827). For the same reason, `client_name` can't
+  hold `<`, `>`, `&`, quotes, backquotes, backslashes nor control characters
 - **PKCE**: public clients should always use PKCE for authorization
 - **Loopback ports**: with `paccLoopbackAnyPort`, only the port may differ
   from a declared loopback redirect URI: scheme, host (no switch between

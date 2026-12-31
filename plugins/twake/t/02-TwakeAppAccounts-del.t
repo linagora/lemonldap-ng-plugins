@@ -30,6 +30,12 @@ my $res   = $client->_post(
     accept => 'text/html',
 );
 my $id = expectCookie($res);
+( my $token ) =
+  $client->_get(
+    '/deviceaccounts',
+    accept => 'text/html',
+    cookie => "lemonldap=$id",
+  )->[2]->[0] =~ /id="token" value="([^"]+)"/;
 
 my $plugin =
   $client->p->loadedModules
@@ -107,7 +113,7 @@ our $accounts_error = 0;
 
 sub del {
     my ($uid) = @_;
-    my $body = to_json( { uid => $uid } );
+    my $body = to_json( { uid => $uid, token => $token } );
     return $client->_post(
         '/deviceaccounts/del',
         IO::String->new($body),
@@ -187,7 +193,7 @@ is( $res->[0], 500, 'an LDAP error from getAccounts is propagated' );
             undef, 5 );
     };
 }
-my $add_body = to_json( { name => 'ok' } );
+my $add_body = to_json( { name => 'ok', token => $token } );
 $res = $client->_post(
     '/deviceaccounts/add',
     IO::String->new($add_body),

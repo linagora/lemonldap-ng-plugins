@@ -130,9 +130,11 @@ sub _checkNativeMetadata {
     # client_name becomes the RP display name, which portal pages (consent,
     # consent list) insert unescaped before LLNG 2.24. A native app has no need
     # to carry markup in its name; refuse one that could break out into HTML.
+    # "&" is refused too: the consent page reads the name from an attribute,
+    # where the browser decodes the entities, then inserts it as HTML.
     my $name = $client_metadata->{client_name};
     if ( defined $name
-        and ( ref $name or $name =~ m{[<>"'`\\]|[\x00-\x1f]} ) )
+        and ( ref $name or $name =~ m{[<>&"'`\\]|[\x00-\x1f]} ) )
     {
         $self->logger->error( 'PACC: Rejecting native client registration '
               . 'with a client_name containing markup (strict mode enabled)' );

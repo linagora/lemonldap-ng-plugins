@@ -420,3 +420,43 @@ Malformed test for <attribute>/<key>: only regexp ref or sub are accepted (type 
 
 An invalid regexp is reported at build time. `.pm` overrides can use
 `qr//` (or a subroutine, which JSON cannot express) directly.
+
+### What a JSON override may hold
+
+`Build.pm` writes parts of the overrides in Perl, JavaScript and JSON files.
+`lemonldap-ng-store` (at install time) and `llng-build-manager-files` check that
+the content of a JSON override does not become code in these generated files,
+nor breaks them.
+
+**This does not make an override harmless**: it can set default values of the
+configuration, including those that name modules or hold expressions. Only
+install plugins and stores you trust.
+
+This is accepted:
+
+| Content                                                                                                                                   | Accepted                                                                                  |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `constants`                                                                                                                               | names `PE_[A-Za-z0-9_]+`, integers of 9 digits at most                                    |
+| names of attributes and ctrees, `type`; `title` (required), leaves, `form` and `nodes_filter` of the nodes                                | ASCII letters, digits and `_`, not starting with a digit. The displayed text is in `lang` |
+| `default`, `select`, `msgFail`, `keyMsgFail`, `help`, `get`, `template` (keys included), `help` of the nodes, `k` and `v` of `authPlugin` | any text without `"`, `\`, line break, control character nor `__KEY__`; no JSON boolean   |
+| `test`, `keyTest`                                                                                                                         | a subset of the Perl regexps, see below                                                   |
+| `documentation`, `lang`, any other field                                                                                                  | anything but an infinite number (`1e999`): only written in JSON files                     |
+
+`Build.pm` removes the quotes of some texts. So, in the values above, `true` and
+`false` can't be the key of an object, and the last value of an object (in the
+order of the keys: `v` in a `select` option) can't be a number with leading
+zeros (`"007"`) or non-ASCII digits.
+
+Regexps are written in printable ASCII and may use:
+
+- literals, classes, quantifiers, alternatives, `(...)`, `(?:...)`, `(?i:...)`,
+  `(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`;
+- `$` as an anchor only (at the end, or before `)` or `|`), else `\$`;
+- `\@`, or `@` just before `\`, `[` or `]`;
+- a backslash before a punctuation character, `\d \s \w \h \v \b` and their
+  uppercase forms, `\R \A \z \Z \t \n \r \f`, `\xHH` and `\x{HHHH}`. Not `\c`,
+  `\N`, `\Q`, `\p{...}` nor the backreferences.
+
+The function `json_extension_error` does this check. If you change it, change
+its two copies: `store/t/05-store-overrides.t` compares them. When a new version
+of `Build.pm` writes another field in a generated file, add it there.
