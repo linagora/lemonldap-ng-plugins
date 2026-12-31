@@ -123,7 +123,16 @@ sub refused {
     }
 }
 
+# LLNG 2.0.0 has none of these plugins. Only a missing file skips the tests.
+sub need {
+    my ($name) = @_;
+    my $file = "Lemonldap/NG/Portal/Plugins/$name.pm";
+    plan skip_all => "$name needs a later LLNG"
+      unless grep { !ref and -e "$_/$file" } @INC;
+}
+
 subtest 'Impersonation' => sub {
+    need('Impersonation');
     portal( impersonationRule => 1 );
 
     my $id =
@@ -144,6 +153,7 @@ subtest 'Impersonation' => sub {
 };
 
 subtest 'Impersonation with other settings' => sub {
+    need('Impersonation');
     portal(
         impersonationRule             => 1,
         impersonationPrefix           => 'orig_',
@@ -156,6 +166,7 @@ subtest 'Impersonation with other settings' => sub {
 
 # Nothing left to compare the real user with
 subtest 'Impersonation with every identifier hidden' => sub {
+    need('Impersonation');
     for my $ini (
         { impersonationHiddenAttributes => '_user uid mail' },
         { hiddenAttributes              => '_password _user uid mail' },
@@ -217,6 +228,7 @@ subtest 'Attribute with the prefix, without Impersonation' => sub {
 };
 
 subtest 'ContextSwitching' => sub {
+    need('ContextSwitching');
     for my $ini ( {}, { contextSwitchingPrefix => 'ctx' } ) {
         portal(
             contextSwitchingRule           => 1,

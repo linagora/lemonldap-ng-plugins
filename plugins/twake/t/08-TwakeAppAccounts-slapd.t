@@ -11,6 +11,9 @@ BEGIN {
     plan skip_all => 'LLNGTESTLDAP is not set' unless $ENV{LLNGTESTLDAP};
     require 't/test-lib.pm';
     require 't/test-ldap.pm';
+
+    # Not set by the first releases of LLNG 2.0
+    $main::slapd_url //= 'ldap://127.0.0.1:19389/';
 }
 
 my $client = LLNG::Manager::Test->new( {
