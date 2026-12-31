@@ -48,6 +48,8 @@ $res = $client->_get(
     cookie => "lemonldap=$id",
 );
 is( $res->[0], 200, 'the accounts page is displayed' );
+my ($token) = $res->[2]->[0] =~ /id="token" value="([^"]+)"/;
+ok( $token, 'the accounts page holds a token' );
 
 $res = $client->_get( '/static/common/appaccounts.js',
     accept => 'application/javascript', );
@@ -74,7 +76,7 @@ for my $path (qw(add del)) {
 # HIDDEN__ marks a token-API account: a user cannot create one, which would
 # be invisible in the list and would bypass the account limit.
 for my $name ( 'HIDDEN__x', 'HIDDEN__HIDDEN__x', '  HIDDEN__x' ) {
-    my $body = '{"name":"' . $name . '"}';
+    my $body = qq'{"name":"$name","token":"$token"}';
     $res = $client->_post(
         '/deviceaccounts/add',
         IO::String->new($body),
@@ -84,6 +86,7 @@ for my $name ( 'HIDDEN__x', 'HIDDEN__HIDDEN__x', '  HIDDEN__x' ) {
         cookie => "lemonldap=$id",
     );
     is( $res->[0], 400, "a name starting with HIDDEN__ is refused ($name)" );
+    like( $res->[2]->[0], qr/Bad name/, '... because of the name' );
 }
 
 # The HTML error path uses the template that ships with the plugin

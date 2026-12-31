@@ -24,10 +24,10 @@ BEGIN {
 {
 
     package t::Mesg;
-    sub new     { return bless {}, shift }
-    sub code    { return 0 }
+    sub new     { my ( $class, %args ) = @_; return bless {%args}, $class }
+    sub code    { return $_[0]->{code} || 0 }
     sub error   { return '' }
-    sub entries { return }
+    sub entries { return $_[0]->{entry} || () }
     sub count   { return 0 }
 
     package t::Ldap;
@@ -35,8 +35,13 @@ BEGIN {
     sub new      { return bless {}, shift }
     sub root_dse { return 1 }
     sub bind     { return t::Mesg->new }
-    sub search   { return t::Mesg->new }
-    sub modify   { return t::Mesg->new }
+
+    # Only the new account is read back
+    sub search {
+        my ( $self, %args ) = @_;
+        return t::Mesg->new( ( $args{scope} eq 'base' ) ? ( entry => 1 ) : () );
+    }
+    sub modify   { return t::Mesg->new( code => 32 ) }
 
     sub add {
         my ( $self, $dn, %args ) = @_;
@@ -67,6 +72,12 @@ my $res   = $client->_post(
     accept => 'text/html',
 );
 my $id = expectCookie($res);
+( my $token ) =
+  $client->_get(
+    '/deviceaccounts',
+    accept => 'text/html',
+    cookie => "lemonldap=$id",
+  )->[2]->[0] =~ /id="token" value="([^"]+)"/;
 
 my $plugin =
   $client->p->loadedModules->{
@@ -76,7 +87,7 @@ $plugin->ldap( t::Ldap->new );
 # Create an account and return what was answered and stored
 sub add {
     @t::Ldap::ADDS = ();
-    my $body = to_json( {} );
+    my $body = to_json( { token => $token } );
     my $res  = $client->_post(
         '/deviceaccounts/add',
         IO::String->new($body),
