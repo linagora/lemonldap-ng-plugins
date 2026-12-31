@@ -211,9 +211,8 @@ Description: llng-build-manager-files with test/keyTest compilation
  tests to Manager/Attributes.pm as plain strings and every configuration
  save fails with "Malformed test".
  .
- It also generates the configuration metadata of the new (React) manager
- (nstruct.json, new/*.json), backported to 2.23 by
- linagora-lemonldap-ng-plugin-new-manager. Obsolete with LemonLDAP::NG 3.0.
+ It also checks the content of JSON manager overrides. Obsolete with
+ LemonLDAP::NG 3.0.
 EOF
 
 install -D -m 0755 "${REPO_ROOT}/store/scripts/llng-build-manager-files" \
