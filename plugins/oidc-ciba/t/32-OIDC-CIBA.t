@@ -1621,6 +1621,116 @@ subtest "CIBA issuer rule: re-checked at issuance" => sub {
     expectLevelRefusal( $auth_req_id, '' );
 };
 
+# Messages logged by $plugin during $code, by the core too with $all
+sub logsOf {
+    my ( $plugin, $code, $all ) = @_;
+    my ( @logs, %saved );
+    no strict 'refs';
+    no warnings 'redefine';
+    foreach my $class ( map { ref $_ } $plugin->logger, $plugin->userLogger ) {
+        foreach my $level (qw(debug info notice warn error)) {
+            my $name = "${class}::$level";
+            next if exists $saved{$name};
+            $saved{$name} = $class->can($level);
+            *{$name} = sub {
+                push @logs, $_[1] if $all or scalar(caller) eq ref $plugin;
+            };
+        }
+    }
+    my $res = eval { $code->() };
+    my $err = $@;
+    foreach ( keys %saved ) {
+        if ( $saved{$_} ) { *{$_} = $saved{$_} }
+
+        # The class has no such method, AUTOLOAD does it
+        else { undef *{$_} }
+    }
+    die $err if $err;
+    return ( $res, @logs );
+}
+
+# The value sent is "x\nforged": it must be logged, on a single line
+sub expectOneLine {
+    my ( $plugin, $name, $code ) = @_;
+    my ( $res, @logs ) = logsOf( $plugin, $code );
+    ok( ( grep { /x.forged/s } @logs ), "$name: value logged" );
+    ok( !( grep { /[\r\n]/ } @logs ), "$name: on one line" )
+      or diag explain \@logs;
+    return $res;
+}
+
+subtest "CIBA logs: a login_hint does not forge lines" => sub {
+    my $plugin =
+      $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::OIDCCIBA'};
+    my $hint = { login_hint => "x\nforged" };
+    local $plugin->conf->{userControl} = '';
+    expectReject(
+        expectOneLine(
+            $plugin, 'login_hint', sub { bcAuthorize( '', params => $hint ) }
+        ),
+        400,
+        'unknown_user_id'
+    );
+    my $id = login( $op, 'dwho' );
+    expectReject(
+        expectOneLine(
+            $plugin,
+            'direct route',
+            sub {
+                bcAuthorize( '', params => $hint, cookie => "lemonldap=$id" );
+            }
+        ),
+        403,
+        'invalid_request'
+    );
+};
+
+subtest "CIBA logs: an auth_req_id does not forge lines" => sub {
+    my $plugin =
+      $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::OIDCCIBA'};
+    foreach my $id ( "x\nforged", "x\rforged", 'x forged' ) {
+        my $body = JSON->new->utf8->encode(
+            { auth_req_id => $id, status => 'approved' } );
+        my %calls = (
+            poll => sub {
+                my $query = buildForm( {
+                        grant_type    => 'urn:openid:params:grant-type:ciba',
+                        client_id     => 'rpid',
+                        client_secret => 'rpsecret',
+                        auth_req_id   => $id,
+                    }
+                );
+                return $op->_post(
+                    '/oauth2/token', IO::String->new($query),
+                    accept => 'application/json',
+                    length => length($query),
+                );
+            },
+            callback => sub {
+                return $op->_post(
+                    '/oauth2/ciba-callback',
+                    IO::String->new($body),
+                    accept => 'application/json',
+                    type   => 'application/json',
+                    length => length($body),
+                    custom =>
+                      { HTTP_AUTHORIZATION => 'Bearer callback_secret' },
+                );
+            },
+        );
+        foreach my $name ( sort keys %calls ) {
+
+            # The core logs the ids that it does not find
+            my ( $res, @logs ) = logsOf( $plugin, $calls{$name}, 1 );
+            is( $res->[0], 400, "$name: refused" );
+            ok( scalar( grep { /Session not found/ } @logs ),
+                "$name: logs captured" );
+            is_deeply( [ grep { /x.forged/s } @logs ],
+                [], "$name: value not logged" );
+        }
+    }
+};
+
 subtest "CIBA logs do not disclose session ids nor auth_req_id" => sub {
     my ( @logs, $auth_req_id, $sid );
     my $plugin =

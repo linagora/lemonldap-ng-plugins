@@ -2,11 +2,12 @@ package Lemonldap::NG::Portal::Plugins::OIDCCIBA;
 
 use strict;
 use Mouse;
-use JSON qw(decode_json encode_json);
+use JSON qw(decode_json encode_json to_json);
 use Digest::SHA qw(sha256_hex);
 use Encode qw(encode);
 use Crypt::JWT qw(decode_jwt);
 use Lemonldap::NG::Common::JWT qw(getJWTHeader);
+use Lemonldap::NG::Common::Session;
 use Lemonldap::NG::Common::UserAgent;
 use Lemonldap::NG::Portal::Main::Constants qw(
   PE_OK
@@ -364,7 +365,9 @@ sub _backchannelAuthenticationAuthImpl {
     # Verify login_hint matches authenticated user
     unless ( $login_hint eq $user ) {
         $self->userLogger->warn(
-"CIBA: login_hint ($login_hint) doesn't match authenticated user ($user)"
+            'CIBA: login_hint ('
+              . _forLog($login_hint)
+              . ") doesn't match authenticated user ($user)"
         );
 
         # Fall back to standard flow (notify external channel)
@@ -407,6 +410,13 @@ sub _backchannelAuthenticationAuthImpl {
 
     my $client_id =
       $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsClientID};
+    my $user_session_id = $req->userData->{_session_id};
+
+    # No consent was displayed here: like the core, ignore offline_access
+    # unless the RP is exempted from it.
+    my $offline = $self->_offlineGranted( $rp, $scope )
+      && $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsBypassConsent};
+    $scope = _stripOfflineAccess($scope);
 
     # Build session info from current user session
     my $sessionInfo = {
@@ -419,7 +429,8 @@ sub _backchannelAuthenticationAuthImpl {
 
     # Generate access token
     my $access_token =
-      $self->oidc->newAccessToken( $req, $rp, $scope, $sessionInfo, {} );
+      $self->oidc->newAccessToken( $req, $rp, $scope, $sessionInfo,
+        { user_session_id => $user_session_id } );
 
     unless ($access_token) {
         return $self->_cibaError( $req, 'server_error', 500 );
@@ -445,20 +456,11 @@ sub _backchannelAuthenticationAuthImpl {
     }
 
     # Generate refresh token if configured
-    if ( $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsRefreshToken} ) {
-        my $refreshTokenSession = $self->oidc->newRefreshToken(
-            $rp,
-            {
-                %$sessionInfo,
-                scope        => $scope,
-                client_id    => $client_id,
-                _session_uid => $sessionInfo->{_session_uid} || $user,
-                grant_type   => 'urn:openid:params:grant-type:ciba',
-            },
-        );
-        $token_response->{refresh_token} = $refreshTokenSession->id
-          if $refreshTokenSession;
-    }
+    my ( $refresh_token, $refresh_error ) =
+      $self->_newRefreshToken( $req, $rp, $scope, $offline, $req->userData,
+        $user_session_id );
+    return $self->_cibaError( $req, 'server_error', 500 ) if $refresh_error;
+    $token_response->{refresh_token} = $refresh_token if $refresh_token;
 
     $self->auditLog(
         $req,
@@ -563,6 +565,16 @@ sub authenticationCallback {
         );
     }
 
+    # Only the first decision counts, even if two callbacks read `pending`
+    unless ( $self->_claim( $auth_req_id, 'decision' ) ) {
+        $self->logger->error('CIBA callback: Session already processed');
+        return $self->p->sendJSONresponse(
+            $req,
+            { error => 'invalid_request' },
+            code => 400
+        );
+    }
+
     my $rp   = $cibaSession->{rp};
     my $user = $cibaSession->{user};
 
@@ -612,7 +624,24 @@ sub authenticationCallback {
     }
 
     # Update CIBA session
-    $self->_updateCibaSession( $auth_req_id, $cibaSession );
+    unless (
+        $self->_updateCibaSession(
+            $auth_req_id,
+            {
+                map { $_ => $cibaSession->{$_} }
+                  grep { defined $cibaSession->{$_} }
+                  qw(status auth_time user_session_id error)
+            }
+        )
+      )
+    {
+        $self->logger->error('CIBA callback: Unable to record the decision');
+        return $self->p->sendJSONresponse(
+            $req,
+            { error => 'server_error' },
+            code => 500
+        );
+    }
 
     # If ping mode, notify the client
     if (   $cibaSession->{ciba_mode} eq 'ping'
@@ -674,7 +703,7 @@ sub handleCibaGrant {
 
         # Check polling interval (slow_down error) - only when pending
         my $interval   = $self->conf->{oidcServiceCibaInterval} || 5;
-        my $last_poll  = $cibaSession->{last_poll_time}         || 0;
+        my $last_poll  = $self->_lastPoll($auth_req_id);
         my $now        = time;
         my $time_since = $now - $last_poll;
 
@@ -687,9 +716,9 @@ sub handleCibaGrant {
             return PE_SENDRESPONSE;
         }
 
-        # Update last poll time
-        $cibaSession->{last_poll_time} = $now;
-        $self->_updateCibaSession( $auth_req_id, $cibaSession );
+        # Not in the CIBA session: a session is always written as a whole, so
+        # a poll could overwrite the decision that a callback records meanwhile.
+        $self->_pollRecord( $auth_req_id, { last_poll_time => $now } );
 
         $self->logger->debug('CIBA grant: Authorization pending');
         $req->response(
@@ -707,6 +736,19 @@ sub handleCibaGrant {
 
     # Status = approved: generate tokens
     if ( $cibaSession->{status} eq 'approved' ) {
+
+        # Consume the request before anything is issued: of several concurrent
+        # polls, one gets the tokens. Nothing below can be retried.
+        unless ( $self->_consumeCibaSession($auth_req_id) ) {
+            $self->userLogger->warn(
+                    'CIBA grant: request '
+                  . $self->_idDigest($auth_req_id)
+                  . " already used by RP $rp" );
+            $req->response(
+                $self->oidc->sendOIDCError( $req, 'invalid_grant', 400 ) );
+            return PE_SENDRESPONSE;
+        }
+
         $self->logger->debug('CIBA grant: Generating tokens');
 
         my $user_session_id = $cibaSession->{user_session_id};
@@ -722,7 +764,6 @@ sub handleCibaGrant {
           $self->p->getApacheSession( $user_session_id, kind => 'SSO' );
         unless ($session) {
             $self->logger->error('CIBA grant: User session not found');
-            $self->_deleteCibaSession($auth_req_id);
             $req->response(
                 $self->oidc->sendOIDCError( $req, 'invalid_grant', 400 ) );
             return PE_SENDRESPONSE;
@@ -730,15 +771,12 @@ sub handleCibaGrant {
 
         my $sessionInfo = $session->data;
         my $scope       = $cibaSession->{scope};
-        my $client_id =
-          $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsClientID};
 
         # Re-evaluate the rules at issuance: the configuration could have
         # changed between the request and the approval.
         unless ( $self->_checkIssuerRule( $req, $sessionInfo ) ) {
             $self->userLogger->warn(
                 'CIBA grant: user refused by the OIDC service rule');
-            $self->_deleteCibaSession($auth_req_id);
             $session->remove;
             $req->response(
                 $self->oidc->sendOIDCError( $req, 'access_denied', 400 ) );
@@ -747,7 +785,6 @@ sub handleCibaGrant {
 
         unless ( $self->_checkCibaRule( $req, $rp, $sessionInfo ) ) {
             $self->userLogger->warn('CIBA grant: user refused by the RP rule');
-            $self->_deleteCibaSession($auth_req_id);
             $session->remove;
             $req->response(
                 $self->oidc->sendOIDCError( $req, 'access_denied', 400 ) );
@@ -765,7 +802,6 @@ sub handleCibaGrant {
             $self->userLogger->warn(
 "CIBA grant: authentication level is too low for RP $rp"
             );
-            $self->_deleteCibaSession($auth_req_id);
             $session->remove;
             $req->response(
                 $self->oidc->sendOIDCError( $req, 'access_denied', 400 ) );
@@ -774,12 +810,16 @@ sub handleCibaGrant {
 
         # The scope was resolved at /bc-authorize; keep the openid invariant.
         unless ( $self->_hasOpenidScope($scope) ) {
-            $self->_deleteCibaSession($auth_req_id);
             $session->remove;
             $req->response(
                 $self->oidc->sendOIDCError( $req, 'invalid_scope', 400 ) );
             return PE_SENDRESPONSE;
         }
+
+        # The scope was sent to the channel, so the user approved
+        # offline_access with it.
+        my $offline = $self->_offlineGranted( $rp, $scope );
+        $scope = _stripOfflineAccess($scope);
 
         # Create access token
         my $access_token = $self->oidc->newAccessToken(
@@ -830,25 +870,15 @@ sub handleCibaGrant {
         }
 
         # Add refresh token if configured
-        if (
-            $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsRefreshToken} )
-        {
-            my $refreshTokenSession = $self->oidc->newRefreshToken(
-                $rp,
-                {
-                    %$sessionInfo,
-                    scope        => $scope,
-                    client_id    => $client_id,
-                    _session_uid => $sessionInfo->{_session_uid}
-                      || $cibaSession->{user},
-                    grant_type => 'urn:openid:params:grant-type:ciba',
-                },
-            );
-
-            if ($refreshTokenSession) {
-                $token_response->{refresh_token} = $refreshTokenSession->id;
-            }
+        my ( $refresh_token, $refresh_error ) =
+          $self->_newRefreshToken( $req, $rp, $scope, $offline, $sessionInfo,
+            $user_session_id );
+        if ($refresh_error) {
+            $req->response(
+                $self->oidc->sendOIDCError( $req, 'server_error', 500 ) );
+            return PE_SENDRESPONSE;
         }
+        $token_response->{refresh_token} = $refresh_token if $refresh_token;
 
         $self->auditLog(
             $req,
@@ -857,9 +887,6 @@ sub handleCibaGrant {
             rp      => $rp,
             user    => $cibaSession->{user},
         );
-
-        # Delete CIBA session (tokens have been issued)
-        $self->_deleteCibaSession($auth_req_id);
 
         $req->response( $self->p->sendJSONresponse( $req, $token_response ) );
         return PE_SENDRESPONSE;
@@ -872,6 +899,70 @@ sub handleCibaGrant {
 }
 
 # Private helper methods
+
+# offline_access counts only if the RP is allowed to use it, as on
+# /oauth2/authorize
+sub _offlineGranted {
+    my ( $self, $rp, $scope ) = @_;
+    return (  $self->oidc->_hasScope( 'offline_access', $scope )
+          and $self->oidc->rpOptions->{$rp}
+          ->{oidcRPMetaDataOptionsAllowOffline} ) ? 1 : 0;
+}
+
+# Like the core: offline_access asks for a kind of refresh token, it is never
+# part of the scope of the tokens
+sub _stripOfflineAccess {
+    my ($scope) = @_;
+    return join ' ', grep { $_ ne 'offline_access' } split /\s+/, $scope;
+}
+
+# Create the refresh token under the same conditions and with the same content
+# as the authorization code grant of the core: an offline token embeds the user
+# data and lives on its own, an online one depends on the SSO session. The core
+# takes a refresh token without user_session_id for an offline one.
+# Returns ( token id, error )
+sub _newRefreshToken {
+    my ( $self, $req, $rp, $scope, $offline, $userData, $user_session_id ) = @_;
+    my $oidc = $self->oidc;
+
+    return
+      unless $offline
+      or $oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsRefreshToken};
+
+    my $trace = $self->conf->{whatToTrace};
+    my %info  = (
+        scope        => $scope,
+        client_id    => $oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsClientID},
+        _session_uid => $userData->{$trace},
+        grant_type   => 'urn:openid:params:grant-type:ciba',
+        _oidc_sid    => $oidc->getSidFromSession( $rp, $userData ),
+    );
+    if ($offline) {
+        %info = (
+            (
+                map  { $_ => $userData->{$_} }
+                grep { !/^(?:_session|_utime$|_lastSeen$)/ } keys %$userData
+            ),
+            %info,
+            auth_time => $userData->{_lastAuthnUTime},
+        );
+    }
+    else {
+        %info = (
+            %info,
+            user_session_id  => $user_session_id,
+            $trace           => $userData->{$trace},
+            _oidc_logout_sub => $oidc->getUserIDForRP( $req, $rp, $userData ),
+        );
+    }
+
+    my $session = $oidc->_generateRefreshToken( $req, $rp, \%info, $offline );
+    unless ($session) {
+        $self->logger->error('CIBA: Unable to create the refresh token');
+        return ( undef, 1 );
+    }
+    return $session->id;
+}
 
 sub _cibaError {
     my ( $self, $req, $error, $code, $description ) = @_;
@@ -967,7 +1058,7 @@ sub _resolveUserFromHint {
     # resolve it through the configured backends instead of trusting it.
     if ( defined $login_hint ) {
         $self->logger->debug(
-            "CIBA: Resolving user from login_hint: $login_hint");
+            'CIBA: Resolving user from login_hint: ' . _forLog($login_hint) );
 
         my $sessionInfo = $self->_lookupUser( $req, $login_hint );
         return ( undef, undef, 'unknown_user_id' ) unless $sessionInfo;
@@ -1009,6 +1100,13 @@ sub _resolveUserFromHint {
     }
 
     return ( undef, undef, 'invalid_request' );
+}
+
+# A value received from outside must not be able to start a new log line
+sub _forLog {
+    my $value = substr( $_[0] // '', 0, 128 );
+    $value =~ s/[^\x20-\x7e]/?/g;
+    return $value;
 }
 
 sub _subIsLogin {
@@ -1056,7 +1154,9 @@ sub _lookupUser {
 
     my $error = $self->p->process($req);
     if ( $error != PE_OK ) {
-        $self->logger->info("CIBA: user '$user' not found (error: $error)");
+        $self->logger->info( "CIBA: user '"
+              . _forLog($user)
+              . "' not found (error: $error)" );
         return;
     }
 
@@ -1144,49 +1244,157 @@ sub _createCibaSession {
     my $session = $self->oidc->getOpenIDConnectSession(
         undef,
         'ciba',
-        ttl  => $ttl,
-        info => $info,
+        ttl     => $ttl,
+        info    => $info,
+        noCache => 1,
     );
 
     return undef unless $session;
     return $session->id;
 }
 
+# CIBA sessions never go through the local cache: a node would keep serving a
+# request that was decided or used on another one.
+sub _loadCibaSession {
+    my ( $self, $auth_req_id ) = @_;
+
+    # Client input: the core logs the ids it does not find, and dies when
+    # hashing wide characters. Ids are printable ASCII.
+    return undef if $auth_req_id =~ /[^\x21-\x7e]/;
+
+    return $self->oidc->getOpenIDConnectSession( $auth_req_id, 'ciba',
+        noCache => 1 );
+}
+
 sub _getCibaSession {
     my ( $self, $auth_req_id ) = @_;
-
-    # Client input: core dies when hashing wide characters, ids are ASCII
-    return undef if $auth_req_id =~ /[^\x00-\x7f]/;
-
-    my $session = $self->oidc->getOpenIDConnectSession( $auth_req_id, 'ciba' );
-    return undef unless $session;
-
-    return $session->data;
+    my $session = $self->_loadCibaSession($auth_req_id);
+    return $session ? $session->data : undef;
 }
 
+# Only the callback writes in a CIBA session, and in one go: a poll must not
+# see `approved` without the rest.
 sub _updateCibaSession {
     my ( $self, $auth_req_id, $data ) = @_;
-
-    my $session = $self->oidc->getOpenIDConnectSession( $auth_req_id, 'ciba' );
-    return 0 unless $session;
-
-    # Update session data
-    foreach my $key ( keys %$data ) {
-        next if $key eq '_type' || $key eq '_utime';
-        $session->update( { $key => $data->{$key} } );
-    }
-
-    return 1;
+    my $session = $self->_loadCibaSession($auth_req_id) or return 0;
+    return $session->update($data);
 }
 
+# Returns true only if this call removed the session
 sub _deleteCibaSession {
     my ( $self, $auth_req_id ) = @_;
+    my $session = $self->_loadCibaSession($auth_req_id) or return 0;
+    my $removed = $session->remove;
+    if ( my $poll = $self->_pollRecord($auth_req_id) ) {
+        $poll->remove;
+    }
+    return $removed;
+}
 
-    my $session = $self->oidc->getOpenIDConnectSession( $auth_req_id, 'ciba' );
-    return 0 unless $session;
+# Single use of an approved request. Removing the session does not tell who
+# removed it, except with the File backend: a record created once does.
+sub _consumeCibaSession {
+    my ( $self, $auth_req_id ) = @_;
+    return 0 unless $self->_claim( $auth_req_id, 'grant' );
+    return $self->_deleteCibaSession($auth_req_id);
+}
 
-    $session->remove;
-    return 1;
+# True for the first caller only. The record is left to expire: a late caller
+# must still find it.
+sub _claim {
+    my ( $self, $auth_req_id, $purpose ) = @_;
+    return $self->_createOnce(
+        _recordId( $auth_req_id, $purpose ),
+        $self->_recordInfo($purpose),
+        $self->conf->{oidcServiceCibaMaxExpiration} || 300
+    );
+}
+
+# Create a session under a fixed id. True for a single caller, false if the
+# record exists.
+sub _createOnce {
+    my ( $self, $id, $info, $ttl ) = @_;
+    my %opts   = $self->oidc->_storeOpts;
+    my $module = $opts{storageModule};
+    my %args   = (
+        %opts,
+        hashStore => 0,
+        kind      => $self->oidc->sessionKind,
+    );
+
+    # Stores without an exclusive creation overwrite the record. This read also
+    # loads the storage module.
+    return 0
+      unless Lemonldap::NG::Common::Session->new( { %args, id => $id } )->error;
+
+    # The Redis store is one of them, but Redis can do it
+    if ( $module->can('_getRedis') ) {
+        my $created = eval {
+            $module->_getRedis( { %{ $opts{storageModuleOptions} || {} } } )
+              ->set(
+                $id,
+                to_json( {
+                        %$info,
+                        _session_id   => $id,
+                        _session_kind => $self->oidc->sessionKind,
+                    }
+                ),
+                'EX', int($ttl) + 1, 'NX'
+              );
+        };
+        $self->logger->error("Unable to write in Redis: $@") if $@;
+        return $created ? 1 : 0;
+    }
+
+    # File, SQL (primary key) and LDAP fail if the id exists. `setId` only
+    # creates, whereas `id` with `force` would update a record created meanwhile.
+    my $session = Lemonldap::NG::Common::Session->new( {
+            %args,
+            storageModuleOptions =>
+              { %{ $opts{storageModuleOptions} || {} }, setId => $id },
+            info => $info,
+        }
+    );
+    return $session->error ? 0 : 1;
+}
+
+sub _lastPoll {
+    my ( $self, $auth_req_id ) = @_;
+    my $poll = $self->_pollRecord($auth_req_id) or return 0;
+    return $poll->data->{last_poll_time} || 0;
+}
+
+# Get the polling record of a request. With $info, create it or update it.
+sub _pollRecord {
+    my ( $self, $auth_req_id, $info ) = @_;
+    my $session = Lemonldap::NG::Common::Session->new( {
+            $self->oidc->_storeOpts,
+            hashStore => 0,
+            id        => _recordId( $auth_req_id, 'poll' ),
+            kind      => $self->oidc->sessionKind,
+            (
+                $info
+                ? ( force => 1, info => $self->_recordInfo( 'poll', $info ) )
+                : ()
+            ),
+        }
+    );
+    return $session->error ? undef : $session;
+}
+
+sub _recordId {
+    my ( $auth_req_id, $purpose ) = @_;
+    return sha256_hex("ciba-$purpose|$auth_req_id");
+}
+
+sub _recordInfo {
+    my ( $self, $purpose, $info ) = @_;
+    my $ttl = $self->conf->{oidcServiceCibaMaxExpiration} || 300;
+    return {
+        _type  => "ciba_$purpose",
+        _utime => time - $self->conf->{timeout} + $ttl,
+        %{ $info || {} },
+    };
 }
 
 sub _notifyAuthenticationDevice {
@@ -1278,6 +1486,9 @@ sub _createUserSessionForCiba {
           // $user,
         _user       => $user,
         _utime      => time,
+
+        # Read by the core for the auth_time of the refreshed ID tokens
+        _lastAuthnUTime => $cibaSession->{auth_time},
         _auth       => 'CIBA',
         _authChoice => 'CIBA',
         _scope      => $cibaSession->{scope},

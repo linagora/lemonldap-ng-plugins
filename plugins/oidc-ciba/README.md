@@ -120,6 +120,33 @@ level written as an expression on `$ip` or `$ENV{...}` sees the request of the
 RP server, not the user's device. Refresh tokens already issued are not checked
 again.
 
+## Tokens
+
+Refresh tokens follow the rules of the authorization code grant of the core:
+
+- **offline**: `offline_access` was requested and the RP allows it
+  (`oidcRPMetaDataOptionsAllowOffline`). The token does not depend on the SSO
+  session. On the direct route, where no consent is displayed,
+  `oidcRPMetaDataOptionsBypassConsent` is needed too; with the external channel,
+  the scope is sent to it and the user approves it there.
+- **online**: otherwise, if the RP has `oidcRPMetaDataOptionsRefreshToken`. The
+  token stops working with the SSO session: the user's one on the direct route,
+  the one created at the approval with the external channel.
+
+`offline_access` is never part of the scope of the tokens. The hook
+`oidcGenerateRefreshToken` is called; if it fails, the request gets
+`server_error`.
+
+The first decision received for an `auth_req_id` is final: later callbacks are
+refused. An approved request gives tokens once: it is consumed before they are
+issued, so a poll that fails afterwards cannot be retried and the client must
+send a new request. This holds for simultaneous requests with the `File`,
+`Apache::Session::Browseable::Redis`, SQL (`id` must be the primary key) and
+LDAP session backends. The other ones, such as REST or SOAP, may let
+simultaneous polls through. If the session storage fails while a decision is
+being recorded, the callback gets `server_error` and cannot be sent again: the
+request stays pending until it expires, and the client must send a new one.
+
 ## How It Works
 
 1. **RP sends POST to `/oauth2/bc-authorize`** with client auth + user hint
