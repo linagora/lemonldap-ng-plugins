@@ -28,7 +28,7 @@ my ( $op, $res );
 ok(
     $op = LLNG::Manager::Test->new( {
             ini => {
-                logLevel                  => 'error',
+                logLevel                  => 'warn',
                 logger                    => 't::TestStdLogger',
                 domain                    => 'op.com',
                 portal                    => 'http://auth.op.com',
@@ -128,46 +128,122 @@ count(1);
 # ===========================================================================
 {
     no warnings 'redefine', 'once';
-    *FakeReq::userData = sub { $_[0]->{_userData} };
+    # LLNG 3 keeps there the name of the choice ("Default" without any choice)
+    *FakeReq::data = sub {
+        $_[0]->{data}->{_authChoice} //= 'Default';
+        return $_[0]->{data};
+    };
+    *FakeReq::sessionInfo = sub { $_[0]->{sessionInfo} };
+    *FakeReq::user        = sub { $_[0]->{user} };
+}
+
+# As in the password tab, where the session is shared with sessionInfo
+sub signedIn {
+    my (%session) = @_;
+    return bless {
+        user        => 'dwho',
+        data        => {},
+        sessionInfo => \%session,
+        userData    => \%session
+      },
+      'FakeReq';
 }
 
 @CALLS = ();
-my $req = bless { sessionInfo => {}, _userData => { krbName => 'alice' } },
-  'FakeReq';
+my $req = signedIn( uid => 'owner', _krbLogin => 'owner' );
 is( $plugin->provisionAfterChange( $req, 'dwho', 's3cret', 'old' ),
     PE_OK, 'provisionAfterChange returns PE_OK' );
-is( $CALLS[0]->{princ}, 'dwho@EXAMPLE.COM',
-    'Without krbPrincipalAttribute, the login gives the principal' );
+is( $CALLS[0]->{princ}, 'owner@EXAMPLE.COM',
+    'Without krbPrincipalAttribute, the uid gives the principal' );
 count(2);
 
 {
     local $plugin->conf->{krbPrincipalAttribute} = 'krbName';
     @CALLS = ();
-    $plugin->provisionAfterChange( $req, 'dwho', 's3cret', 'old' );
+    $plugin->provisionAfterChange(
+        signedIn( uid => 'owner', krbName => 'alice', _krbLogin => 'alice' ),
+        'dwho', 's3cret', 'old' );
     is( $CALLS[0]->{princ}, 'alice@EXAMPLE.COM',
         'krbPrincipalAttribute is read from the signed-in user' );
 
+    # Reset by mail: the data of the user are not those of the current session
     @CALLS = ();
-    my $during_auth =
-      bless { sessionInfo => { krbName => 'bob' }, _userData => {} },
+    my $reset = bless {
+        user        => 'dwho',
+        data        => {},
+        sessionInfo => { krbName => 'bob' },
+        userData    => { krbName => 'alice' }
+      },
       'FakeReq';
-    $plugin->provisionAfterChange( $during_auth, 'dwho', 's3cret', 'old' );
+    $plugin->provisionAfterChange( $reset, 'dwho', 's3cret', 'old' );
     is( $CALLS[0]->{princ}, 'bob@EXAMPLE.COM',
-        'or, during authentication, from what the UserDB has read' );
+        'or, in a reset, from what the UserDB has read' );
 
-    @CALLS = ();
-    my $none = bless { sessionInfo => {}, _userData => {} }, 'FakeReq';
-    $plugin->provisionAfterChange( $none, 'dwho', 's3cret', 'old' );
-    is( $CALLS[0]->{princ}, 'dwho@EXAMPLE.COM',
-        'and falls back to the login when the attribute is missing' );
-    count(3);
+    # The session must describe the user recorded at login: otherwise it is an
+    # old session, or the owner acts as somebody else
+    foreach my $session (
+        { uid     => 'dwho' },
+        { uid     => 'dwho',  _krbLogin => 'dwho' },
+        { krbName => 'alice' },
+        { krbName => 'alice', _krbLogin => 'bob' },
+      )
+    {
+        my $n = join ' ', map { "$_=$session->{$_}" } sort keys %$session;
+        @CALLS = ();
+        @LOGS  = ();
+        is(
+            $plugin->provisionAfterChange(
+                signedIn(%$session), 'dwho', 's3cret', 'old'
+            ),
+            PE_OK,
+            "PE_OK with $n"
+        );
+        is( scalar @CALLS, 0, "nothing provisioned with $n" );
+        ok( ( grep { /session that is not tied to a principal/ } @LOGS ),
+            "a warning is logged with $n" );
+        count(3);
+    }
+    count(2);
 }
+
+# Reset by the REST server: only getUser has run, the UserDB is asked
+@CALLS = ();
+$plugin->provisionAfterChange(
+    bless( { user => 'dwho', data => {}, sessionInfo => {} }, 'FakeReq' ),
+    'typed', 's3cret' );
+is( $CALLS[0]->{princ}, 'dwho@EXAMPLE.COM',
+    'In a reset by REST, the principal comes from the UserDB' );
+
+# Change forced during authentication: the user is not authenticated. LLNG sets
+# the old password in data, even if it could not read it.
+foreach my $old ( 'old', undef ) {
+    @CALLS = ();
+    $plugin->provisionAfterChange(
+        bless( {
+                user        => 'dwho',
+                data        => { oldpassword => $old },
+                sessionInfo => {}
+            },
+            'FakeReq'
+        ),
+        'dwho', 's3cret', $old
+    );
+    is( scalar @CALLS, 0, 'Nothing is provisioned by a forced change' );
+}
+
+count(3);
 
 @CALLS = ();
 is( $plugin->provisionAfterChange( $req, 'dwho', '', 'old' ),
     PE_OK, 'An empty password is a no-op' );
-is( $plugin->provisionAfterChange( $req, 'evil user', 's3cret', 'old' ),
-    PE_OK, 'An invalid login is a no-op' );
+is(
+    $plugin->provisionAfterChange(
+        signedIn( uid => 'evil user', _krbLogin => 'evil user' ),
+        'dwho', 's3cret', 'old'
+    ),
+    PE_OK,
+    'An invalid principal name is a no-op'
+);
 is( scalar @CALLS, 0, 'No backend call for either' );
 count(3);
 

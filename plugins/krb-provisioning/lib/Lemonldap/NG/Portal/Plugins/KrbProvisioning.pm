@@ -16,11 +16,21 @@
 # there is no cleartext password (SSO cookie reuse, SAML/OIDC/SPNEGO
 # federation) it is a silent no-op.
 #
-# It also hooks `passwordAfterChange`, so that a password changed on the
-# portal -- in the password tab, or when the directory forces a change after a
-# reset -- reaches Kerberos at once. Without it the key would only follow at
-# the next password login, which never comes for a user who signs in by
-# Kerberos SSO: such a sign-in carries no password.
+# It also hooks `passwordAfterChange`, so that a password changed in the
+# password tab or in a reset by mail reaches Kerberos at once. Without it the
+# key would only follow at the next password login, which never comes for a user
+# who signs in by Kerberos SSO: such a sign-in carries no password. This hook
+# only works with a single backend. The key it sets is the one of the user who
+# signed in: the principal name is kept in the session as _krbLogin at each
+# login, with or without a password.
+#
+# The principal always comes from the user entry that LLNG resolved, never from
+# the login typed in the form. That is not enough with Choice or Combination,
+# where the entries of two directories may carry the same name: there, only the
+# backends listed in krbProvisioningBackends provision, and only in the request
+# that verified the password. Later, LLNG may resolve the user in another
+# backend and rewrite the session, so nothing tells for sure whose password has
+# been changed.
 #
 # kadmind is reached through Authen::Krb5::Admin (libkadm5 bindings): the key is
 # set in memory, no shell, no password on any command line. The module is a hard
@@ -32,6 +42,7 @@
 package Lemonldap::NG::Portal::Plugins::KrbProvisioning;
 
 use strict;
+use JSON;
 use Mouse;
 use Lemonldap::NG::Portal::Main::Constants qw(PE_OK);
 
@@ -43,14 +54,24 @@ use constant name => 'KrbProvisioning';
 
 # Hook: executed just after authentication succeeds and before the second
 # factor / session finalization. At this stage $req->data->{password} still
-# holds the cleartext password for password-based authentication modules, and
-# the login is available as $req->{user}. See the file header for why this is
-# preferred over endAuth (MFA compatibility).
+# holds the cleartext password for password-based authentication modules. See
+# the file header for why this is preferred over endAuth (MFA compatibility).
 use constant betweenAuthAndData => 'provision';
+
+# Entry point: executed when the UserDB has just filled the session data, before
+# the macros.
+use constant afterSub => { setSessionInfo => 'recordLogin' };
 
 # Hook: executed after a password change on the portal succeeded, with the
 # login and the new cleartext password.
 use constant hook => { passwordAfterChange => 'provisionAfterChange' };
+
+# Backends allowed to provision, as a hash. Undefined when LLNG has a single
+# backend: there is nothing to select then.
+has backends => ( is => 'rw' );
+
+# Separators that LLNG may use to join the values of an attribute
+has separators => ( is => 'rw', default => sub { [] } );
 
 # INITIALIZATION
 
@@ -84,6 +105,56 @@ sub init {
               . 'process; provisioning will fail until it is' );
     }
 
+    # With several backends, provision only from those the administrator
+    # listed. An empty list disables provisioning, not the portal: returning 0
+    # here would prevent it from starting.
+    my @list = grep { length }
+      split /[\s,]+/, $self->conf->{krbProvisioningBackends} // '';
+    if ( $self->_isMultiple(qw(authentication userDB)) ) {
+        my %known = map { %{ $self->conf->{$_} || {} } }
+          qw(authChoiceModules combModules);
+        $self->logger->warn( "KrbProvisioning: unknown backend '$_' in "
+              . 'krbProvisioningBackends, ignored' )
+          foreach grep { !$known{$_} } @list;
+        $self->backends( { map { $_ => 1 } grep { $known{$_} } @list } );
+        $self->logger->error( 'KrbProvisioning: krbProvisioningBackends must '
+              . 'list a declared backend with Choice or Combination; no '
+              . 'Kerberos principal will be provisioned until it does' )
+          unless %{ $self->backends };
+    }
+    elsif (@list) {
+        $self->logger->info( 'KrbProvisioning: krbProvisioningBackends is '
+              . 'ignored, there is a single authentication backend' );
+    }
+
+    # The parameters of a backend may replace the global separator
+    my @over = map { $_->{over} } values %{ $self->conf->{combModules} || {} };
+    push @over, map {
+        eval { JSON::from_json( ( split /;\s*/ )[5] ) }
+    } values %{ $self->conf->{authChoiceModules} || {} };
+    $self->separators( [
+            map  { $_->{multiValuesSeparator} // '' } $self->conf,
+            grep { ref eq 'HASH' && exists $_->{multiValuesSeparator} } @over
+        ]
+    );
+
+    # Lasting refusals: at run time, they are only logged at debug level
+    my $opt   = 'proxyAuthServiceImpersonation';
+    my @types = (
+        @{ $self->conf }{qw(authentication userDB)},
+        ( map { ( split /;\s*/ )[ 0, 1 ] }
+              values %{ $self->conf->{authChoiceModules} || {} } ),
+        ( map { $_->{type} } values %{ $self->conf->{combModules} || {} } ),
+    );
+    $self->logger->warn( "KrbProvisioning: $opt is set, users of the Proxy "
+          . 'module will not be provisioned' )
+      if ( grep { ( $_ // '' ) eq 'Proxy' } @types )
+      and grep { ref eq 'HASH' && $_->{$opt} } $self->conf, @over;
+    $self->logger->notice( 'KrbProvisioning: several backends, a password '
+          . 'changed on the portal will reach Kerberos at the next password '
+          . 'login only' )
+      if $self->_isMultiple(qw(authentication userDB passwordDB));
+
     return 1;
 }
 
@@ -92,54 +163,54 @@ sub init {
 # betweenAuthAndData hook
 sub provision {
     my ( $self, $req ) = @_;
+    my $res = $req->authResult;
+    my $ok =
+         defined $res
+      && $res == PE_OK
+      && $self->_module( $req, 'auth' )
+      && $self->_module( $req, 'user' )
+      && !$self->_proxySpoofs($req);
 
-    # Resolve the login used to derive the principal. getUser has run, so the
-    # resolved directory entry is in $req->data->{ldapentry} and $req->{user}
-    # holds the typed login.
-    #
-    # When krbPrincipalAttribute is configured, take the principal name from
-    # the RESOLVED entry (or from what the UserDB already wrote to sessionInfo),
-    # never from the typed login, and skip provisioning if it cannot be
-    # resolved. Deriving the principal from the typed login lets a user of
-    # another password backend, or of an alternate login attribute, re-key
-    # another person's principal before the portal even decides to grant the
-    # session (GHSA-rjgx). Without the attribute, the principal is the login,
-    # as before.
-    my $attr  = $self->conf->{krbPrincipalAttribute};
-    my $login = $req->{user};
-    if ( defined $attr && length $attr ) {
-        $login = $self->_principalAttr( $req, $attr );
-        unless ( defined $login && length $login ) {
-            $self->logger->debug( "KrbProvisioning: krbPrincipalAttribute "
-                  . "'$attr' not resolved from the user entry; "
-                  . "skipping provisioning" );
-            return PE_OK;
-        }
-    }
+    # Tell recordLogin() that it runs for the user who has just signed in
+    $req->data->{_krbSignIn} = 1 if $ok && !$self->backends;
 
     # Cleartext password. Absent on cookie SSO / federation (SAML, OIDC,
     # SPNEGO) -> nothing to provision, silent no-op.
     my $pwd = $req->data->{password};
     return PE_OK unless defined $pwd && length $pwd;
+    unless ($ok) {
+        $self->_refused('no successful authentication in this request');
+        return PE_OK;
+    }
+    my @verifiers = $self->_passwordVerifiers($req) or return PE_OK;
+    return PE_OK unless $self->_backendAllowed($req);
 
-    $self->_provisionLogin( $login, $pwd );
+    # When a scheme of Combination fails, Auth::LDAP may reuse the DN it has
+    # found: the password may then be the one of another entry
+    my $ldap = grep { $_->isa('Lemonldap::NG::Portal::Auth::LDAP') } @verifiers;
+    if ( $ldap && $self->_schemeFailed($req) && !$self->_userInLdap($req) ) {
+        $self->_refused('unable to tell which entry the password belongs to');
+        return PE_OK;
+    }
+
+    $self->_provisionLogin( $self->_loginFromEntry($req), $pwd );
     return PE_OK;    # ALWAYS non-blocking
 }
 
-# Resolve the single scalar value of $attr for this request. Prefer the
-# resolved LDAP entry; fall back to what the UserDB wrote to sessionInfo when
-# the entry exists but did not fetch the attribute (it is not in
-# exportedVars/ldapExportedVars) or when there is no entry at all. A
-# multi-valued attribute (an arrayref in sessionInfo) is rejected rather than
-# stringified: a principal name is single-valued.
-sub _principalAttr {
-    my ( $self, $req, $attr ) = @_;
-    my $entry = $req->data->{ldapentry};
-    my $v;
-    $v = $entry->get_value($attr) if $entry && $entry->can('get_value');
-    $v = $req->{sessionInfo}->{$attr} unless defined $v && length $v;
-    return undef if ref $v;
-    return $v;
+# afterSub entry point. Single backend: keep the principal name of the user who
+# signs in, for the password tab. Impersonation, ContextSwitching and /refresh
+# also read user data, but authenticate nobody: only provision() sets the flag.
+# Otherwise drop the variable, that a remote server may have sent; /refresh
+# then restores the previous one.
+sub recordLogin {
+    my ( $self, $req ) = @_;
+    my $info = $req->{sessionInfo};
+    delete $info->{_krbLogin};
+    if ( delete $req->data->{_krbSignIn} ) {
+        my $login = $self->_scalarAttr($info);
+        $info->{_krbLogin} = $login if defined $login;
+    }
+    return PE_OK;
 }
 
 # passwordAfterChange hook: ($req, $user, $newPassword, $oldPassword)
@@ -147,31 +218,333 @@ sub provisionAfterChange {
     my ( $self, $req, $user, $pwd ) = @_;
     return PE_OK unless defined $pwd && length $pwd;
 
-    # In the password tab the user is signed in: krbPrincipalAttribute comes
-    # from the session. In the change forced after a reset, which happens
-    # during authentication, it may come from what the UserDB has read so
-    # far; otherwise the login. Unlike provision() this falls back to $user
-    # rather than failing closed: here the user is already authenticated as
-    # themselves (the password-tab login, or the reset flow's resolved
-    # sessionInfo->{_user}), so deriving the principal from $user re-keys
-    # their own principal, not a victim's — the GHSA-rjgx vector does not
-    # apply. A multi-valued attribute is still ignored rather than stringified.
-    my $attr = $self->conf->{krbPrincipalAttribute};
-    my $login = $user;
-    if ( defined $attr && length $attr ) {
-        my $userData = eval { $req->userData } || {};
-        for my $info ( $userData, $req->{sessionInfo} || {} ) {
-            my $v = $info->{$attr};
-            next if ref $v;
-            if ( defined $v && length $v ) {
-                $login = $v;
-                last;
-            }
+    # With several backends, the choice may come from a request parameter, or
+    # from a session rewritten by /refresh. Wait for the next password login.
+    if ( $self->_isMultiple(qw(authentication userDB passwordDB)) ) {
+        $self->_refused('password change with several backends');
+        return PE_OK;
+    }
+
+    # Change forced during authentication: the user is not authenticated yet,
+    # and LLNG does not always check the old password. It never opens a session
+    # there, so the user signs in with the new password just after. The key of
+    # data exists even if the old password could not be read.
+    my $data = $req->data;
+    if ( exists $data->{oldpassword} && !$self->_isSignedIn($req) ) {
+        $self->_refused('password change before authentication');
+        return PE_OK;
+    }
+
+    # With ldapGetUserBeforePasswordChange, LLNG searches for the user again and
+    # may change another entry than the one of the session
+    my $info = $req->{sessionInfo} || {};
+    if ( $data->{dn} && $info->{_dn} && $data->{dn} ne $info->{_dn} ) {
+        $self->_refused('the changed entry is not the one of the session');
+        return PE_OK;
+    }
+
+    # In the password tab, the session must still describe the user who signed
+    # in. It does not when this user acts as somebody else (Impersonation,
+    # ContextSwitching), or when /refresh has found another entry.
+    my $login = $self->_scalarAttr($info);
+    if ( $self->_isSignedIn($req) ) {
+        my $owner = $info->{_krbLogin};
+        unless ( defined $owner && defined $login && $owner eq $login ) {
+            $self->logger->warn( 'KrbProvisioning: password changed in a '
+                  . 'session that is not tied to a principal, skipping '
+                  . 'provisioning (see the README)' );
+            return PE_OK;
         }
+    }
+
+    # In a reset by mail, the UserDB has filled the session data. In a reset by
+    # the REST server only getUser has run: ask the UserDB, as provision() does.
+    # $user is the login, which may be the typed one: never use it.
+    else {
+        $login //= $self->_loginFromEntry($req);
     }
 
     $self->_provisionLogin( $login, $pwd );
     return PE_OK;    # ALWAYS non-blocking: the password has changed already
+}
+
+# True in the requests of a signed-in user: importHandlerData shares the
+# session with sessionInfo.
+sub _isSignedIn {
+    my ( $self, $req ) = @_;
+    return ( $req->{userData}
+          && $req->{sessionInfo}
+          && $req->{userData} == $req->{sessionInfo} );
+}
+
+# BACKEND SELECTION
+
+# Since LLNG 3.0, a single service replaces the modules returned by
+# _authentication() and _userDB(), and the Choice modules. It holds the modules
+# of each choice.
+sub _isService {
+    my ($self) = @_;
+    my $auth   = $self->p && $self->p->_authentication;
+    return $auth && $auth->can('auth_modules');
+}
+
+# This service uses the choices as soon as they are declared
+sub _isServiceWithChoices {
+    my ($self) = @_;
+    return $self->_isService && %{ $self->conf->{authChoiceModules} || {} };
+}
+
+# Module in charge of the authentication ("auth") or of the user data ("user")
+# in this request. With LLNG 2, it may be Choice.
+sub _module {
+    my ( $self, $req, $type ) = @_;
+    my $mod = $type eq 'auth' ? $self->p->_authentication : $self->p->_userDB;
+    if ( $self->_isService ) {
+        my $list   = $type eq 'auth' ? 'auth_modules' : 'userdb_modules';
+        my $choice = $req->data->{_authChoice} // '';
+        $mod = $mod && $mod->can($list) ? $mod->$list->{$choice} : undef;
+    }
+    return $mod
+      if $mod
+      and grep { $mod->isa("Lemonldap::NG::Portal::$_") }
+      qw(Main::Auth Main::UserDB Lib::Choice);
+    $self->logger->warn( "KrbProvisioning: unable to find the $type module of "
+          . 'this request, skipping provisioning' );
+    return undef;
+}
+
+# True if one of these parameters is set to Choice or Combination
+sub _isMultiple {
+    my ( $self, @keys ) = @_;
+    return 1 if $self->_isServiceWithChoices;
+    return
+      grep { ( $self->conf->{$_} // '' ) =~ /^(?:Choice|Combination)$/ } @keys;
+}
+
+# Names in a value recorded by Auth::Combination::try(): "A", "A and B", or
+# "[A, UserDB] and [B, UserDB]" (in _auth and in _userDB)
+sub _combNames {
+    my ( $self, $value ) = @_;
+    return grep { length && $_ ne 'and' } split /[\s,\[\]]+/, $value // '';
+}
+
+# Proxy with proxyAuthServiceImpersonation lets the user open the remote session
+# of somebody else: the entry is then not the one of the password. The remote
+# portal does not tell, so refuse as soon as the option is set.
+sub _proxySpoofs {
+    my ( $self, $req ) = @_;
+    my $opt  = 'proxyAuthServiceImpersonation';
+    my $conf = $self->conf;
+    my $info = $req->{sessionInfo} || {};
+    my $res  = grep {
+        (        $_->isa('Lemonldap::NG::Portal::Auth::Proxy')
+              || $_->isa('Lemonldap::NG::Portal::UserDB::Proxy') )
+          && $_->conf->{$opt}
+      } grep { $_ } ( map { $self->_module( $req, $_ ) } qw(auth user) ),
+      map { @{ $req->data->{$_} || [] } } qw(enabledMods0 enabledMods1);
+    foreach ( map { $self->_combNames( $info->{$_} ) } qw(_auth _userDB) ) {
+        my $def = ( $conf->{combModules} || {} )->{$_} or next;
+        next unless ( $def->{type} // '' ) eq 'Proxy';
+        $res ||= { %$conf, %{ $def->{over} || {} } }->{$opt};
+    }
+    $self->_refused("$opt is set") if $res;
+    return $res;
+}
+
+# $req->data->{password} is not always the password that was verified: the REST
+# server sets it before authentication, and it remains there when a scheme of
+# Combination fails and the next one uses a certificate or a Kerberos ticket.
+# Return the modules that verified the password: these all extend _WebForm.
+sub _passwordVerifiers {
+    my ( $self, $req ) = @_;
+    my $ns   = 'Lemonldap::NG::Portal::Auth';
+    my @mods = ( $self->_module( $req, 'auth' ) );
+    my @verifiers;
+    while (@mods) {
+        my $mod = shift @mods or next;
+        if ( $mod->isa("${ns}::Choice") ) {
+            push @mods, @{ $req->data->{enabledMods0} || [] };
+        }
+        elsif ( $mod->isa("${ns}::Combination") ) {
+
+            # Drop the UserDB names
+            my $auth = ( $req->{sessionInfo}->{_auth} // '' ) =~ s/,[^\]]*//gr;
+            foreach my $name ( $self->_combNames($auth) ) {
+                my $def  = $self->conf->{combModules}->{$name} || {};
+                my $type = $def->{type} or next;
+                my $mod  = "${ns}::$type";
+                if ( $type eq 'Custom' ) {
+                    $mod =
+                         ( $def->{over} || {} )->{customAuth}
+                      || $self->conf->{customAuth}
+                      || next;
+                    $mod = "Lemonldap::NG::Portal$mod" if $mod =~ /^::/;
+                }
+                push @mods, $mod;
+            }
+        }
+
+        # These two use the form for something else than a password
+        elsif ( $mod->isa("${ns}::_WebForm")
+            and !$mod->isa("${ns}::GPG")
+            and !$mod->isa("${ns}::WebAuthn") )
+        {
+            push @verifiers, $mod;
+        }
+    }
+    $self->_refused('the password was not verified') unless @verifiers;
+    return @verifiers;
+}
+
+# True if the UserDB of the current scheme of Combination searches in LDAP: it
+# has then replaced the DN left by a failed scheme
+sub _userInLdap {
+    my ( $self, $req ) = @_;
+
+    # Drop the authentication names
+    my $user = ( $req->{sessionInfo}->{_userDB} // '' ) =~ s/\[[^,\]]*,/[/gr;
+    foreach my $name ( $self->_combNames($user) ) {
+        my $type = ( $self->conf->{combModules}->{$name} || {} )->{type} // '';
+        my $mod =
+          $type eq 'Choice'
+          ? ( $req->data->{enabledMods1} || [] )->[0]
+          : "Lemonldap::NG::Portal::UserDB::$type";
+        return 1 if $mod && $mod->isa('Lemonldap::NG::Portal::Lib::LDAP');
+    }
+    return 0;
+}
+
+# With Choice or Combination, tell whether every backend involved in this
+# request is listed in krbProvisioningBackends. The names are the ones LLNG
+# recorded: _choice, set by Lib::Choice::checkChoice(), and _auth and _userDB,
+# set by Auth::Combination::try(). A backend that cannot be determined is
+# refused. To be called in the request that verified the password only.
+#
+# One may contain the other: a choice may be a Combination, and a module of a
+# Combination may be Choice. Both names are needed then.
+sub _backendAllowed {
+    my ( $self, $req ) = @_;
+    my $allowed = $self->backends or return 1;
+    return 0 unless %$allowed;
+
+    my $info  = $req->{sessionInfo} || {};
+    my @types = grep { defined } @{ $self->conf }{qw(authentication userDB)};
+    push @types, 'Choice' if $self->_isServiceWithChoices;
+    my %done;
+    while ( defined( my $type = shift @types ) ) {
+        next unless $type =~ /^(?:Choice|Combination)$/;
+        next if $done{$type}++;
+        my ( @names, @modules );
+        if ( $type eq 'Choice' ) {
+            my $choice = $info->{_choice} // '';
+            return $self->_refused('the modules used are not in this choice')
+              unless $self->_choiceUsed( $req, $choice );
+            @names = ($choice);
+            my $def = $self->conf->{authChoiceModules}->{$choice} // '';
+            @modules = ( split /;\s*/, $def )[ 0, 1 ];
+        }
+        else {
+            my @auth = $self->_combNames( $info->{_auth} );
+            my @user = $self->_combNames( $info->{_userDB} );
+            @names = ( @auth, @user ) if @auth and @user;
+            @modules =
+              map { ( $self->conf->{combModules}->{$_} || {} )->{type} } @names;
+        }
+        return $self->_refused("no backend recorded by $type")
+          unless grep { length } @names;
+        foreach my $name (@names) {
+            return $self->_refused("backend '$name' is not listed")
+              unless $allowed->{$name};
+        }
+        push @types, grep { defined } @modules;
+    }
+    return 1;
+}
+
+# Lib::Choice records the name each time it is called, but keeps the module of
+# the first call: check that the modules really used are those of $choice. Since
+# LLNG 3.0, the modules are always those of the name kept in data.
+sub _choiceUsed {
+    my ( $self, $req, $choice ) = @_;
+    return length $choice && ( $req->data->{_authChoice} // '' ) eq $choice
+      if $self->_isService;
+    my $used = 0;
+    my @kind = qw(Auth UserDB);
+    foreach my $i ( 0, 1 ) {
+        my $mod = $req->data->{"enabledMods$i"} or next;
+        my $all =
+          $self->p->loadedModules->{"Lemonldap::NG::Portal::$kind[$i]::Choice"};
+        my $expected = $all && $all->modules->{$choice} or return 0;
+        return 0 unless $mod->[0] == $expected;
+        $used++;
+    }
+    return $used;
+}
+
+# Not an error: this is what happens at each login from the other backends
+sub _refused {
+    my ( $self, $reason ) = @_;
+    $self->logger->debug("KrbProvisioning: $reason, skipping provisioning");
+    return 0;
+}
+
+# True when Combination has already given up on a scheme in this request: what
+# that scheme stored may still be there.
+sub _schemeFailed {
+    my ( $self, $req ) = @_;
+    return ( $req->data->{dataKeep} || {} )->{combinationTry};
+}
+
+# USER ENTRY -> LOGIN
+
+# Attribute that holds the principal name
+sub _attr {
+    my $attr = $_[0]->conf->{krbPrincipalAttribute};
+    return defined $attr && length $attr ? $attr : 'uid';
+}
+
+# Value of the attribute in $info, undef if it is missing. Several values are
+# rejected, be they in an array or joined by LLNG: a principal name is
+# single-valued, and nothing tells which one is the user's. _user is the typed
+# login, and _whatToTrace is built from it by default: they do not come from
+# the user entry.
+sub _scalarAttr {
+    my ( $self, $info ) = @_;
+    my $attr = $self->_attr;
+    return undef if $attr =~ /^_(?:user|whatToTrace)$/;
+    my $v = $info->{$attr};
+    return undef unless defined $v && length $v && !ref $v;
+    return undef if grep { index( $v, $_ ) >= 0 } @{ $self->separators };
+    return $v;
+}
+
+# Read the attribute from the user entry when only getUser has run. Each UserDB
+# keeps its entry in its own place: call the setSessionInfo() of the active
+# UserDB on a copy, then drop the copy.
+sub _loginFromEntry {
+    my ( $self, $req ) = @_;
+    my $db   = $self->_module( $req, 'user' ) or return undef;
+    my $data = $req->data;
+    my $info = { %{ $req->{sessionInfo} || {} } };
+    delete $info->{ $self->_attr };
+
+    # Combination does not return an error when it fails: it sets "continue"
+    # and changes the steps, to try the next scheme. Proxy sets a flag in data.
+    # Neither must reach the real request.
+    my $ok = eval {
+        local $req->{sessionInfo} = $info;
+        local $req->{data} =
+          { %$data, dataKeep => { %{ $data->{dataKeep} || {} } } };
+        local $req->{steps}    = $req->{steps};
+        local $req->{continue} = 0;
+        my $res = $db->setSessionInfo($req);
+        $res == PE_OK && !$req->{continue};
+    };
+    $self->logger->debug("KrbProvisioning: unable to read the user entry: $@")
+      if $@;
+    return undef unless $ok;
+
+    return $self->_scalarAttr($info);
 }
 
 # Set the key of the principal derived from $login to $pwd. Errors are logged
@@ -181,14 +554,18 @@ sub _provisionLogin {
     my ( $self, $login, $pwd ) = @_;
 
     unless ( defined $login && length $login ) {
-        $self->logger->debug(
-            'KrbProvisioning: no login available, skipping provisioning');
+        $self->logger->warn( "KrbProvisioning: attribute '"
+              . $self->_attr
+              . "' not found in the user entry, or not single-valued, "
+              . 'skipping provisioning '
+              . '(check krbPrincipalAttribute and the exported variables)' );
         return;
     }
 
     my $princ = $self->_principalFor($login);
     unless ( defined $princ ) {
-        $self->logger->debug( "KrbProvisioning: cannot build a valid Kerberos "
+        $login =~ s/[^\x20-\x7E]/?/g;
+        $self->logger->info( "KrbProvisioning: cannot build a valid Kerberos "
               . "principal from login '$login', skipping" );
         return;
     }

@@ -31,7 +31,7 @@ my ( $op, $res );
 ok(
     $op = LLNG::Manager::Test->new( {
             ini => {
-                logLevel                => 'error',
+                logLevel                => 'warn',
                 logger                  => 't::TestStdLogger',
                 domain                  => 'op.com',
                 portal                  => 'http://auth.op.com',
@@ -137,12 +137,19 @@ count(8);
 # ===========================================================================
 {
     no warnings 'redefine', 'once';
-    *FakeReq::data = sub { $_[0]->{_data} };
+    # LLNG 3 keeps there the name of the choice ("Default" without any choice)
+    *FakeReq::data       = sub {
+        $_[0]->{data}->{_authChoice} //= 'Default';
+        return $_[0]->{data};
+    };
+    *FakeReq::sessionInfo = sub { $_[0]->{sessionInfo} };
+    *FakeReq::user        = sub { $_[0]->{user} };
+    *FakeReq::authResult = sub { $_[0]->{authResult} // PE_OK };
 }
 
 # No cleartext password -> PE_OK, no call (federation / cookie path)
 @CALLS = ();
-my $req_nopwd = bless { user => 'dwho', sessionInfo => {}, _data => {} },
+my $req_nopwd = bless { user => 'dwho', sessionInfo => {}, data  => {} },
   'FakeReq';
 is( $plugin->provision($req_nopwd), PE_OK, 'provision returns PE_OK with no password' );
 is( scalar @CALLS, 0, 'no backend call when password is absent' );
@@ -153,7 +160,7 @@ count(2);
 my $req_ok = bless {
     user        => 'dwho',
     sessionInfo => {},
-    _data       => { password => 's3cret' },
+    data        => { password => 's3cret' },
   },
   'FakeReq';
 is( $plugin->provision($req_ok), PE_OK, 'provision returns PE_OK on success' );
@@ -161,12 +168,24 @@ is( scalar @CALLS, 1, 'one backend call when password present' );
 is( $CALLS[0]->{princ}, 'dwho@EXAMPLE.COM', 'correct principal from fake req' );
 count(3);
 
+# No successful authentication in the request (a session refresh for example)
+@CALLS = ();
+$plugin->provision( bless {%$req_ok, authResult => 5}, 'FakeReq' );
+is( scalar @CALLS, 0, 'no backend call if authentication failed' );
+{
+    no warnings 'redefine';
+    local *FakeReq::authResult = sub { undef };
+    $plugin->provision($req_ok);
+    is( scalar @CALLS, 0, 'no backend call without authentication' );
+}
+count(2);
+
 # Invalid login -> PE_OK, no call
 @CALLS = ();
 my $req_bad = bless {
     user        => 'evil user',
     sessionInfo => {},
-    _data       => { password => 's3cret' },
+    data        => { password => 's3cret' },
   },
   'FakeReq';
 is( $plugin->provision($req_bad), PE_OK, 'provision returns PE_OK on invalid login' );
@@ -179,13 +198,13 @@ count(2);
     local $FAIL = 1;
     @LOGS = ();
     my $req_secret = bless {
-        user        => 'alice',
+        user        => 'dwho',
         sessionInfo => {},
-        _data       => { password => 'T0pS3cr3tValue' },
+        data        => { password => 'T0pS3cr3tValue' },
       },
       'FakeReq';
     is( $plugin->provision($req_secret), PE_OK, 'provision PE_OK despite failure' );
-    ok( ( grep { /failed to provision principal alice\@EXAMPLE\.COM/ } @LOGS ),
+    ok( ( grep { /failed to provision principal dwho\@EXAMPLE\.COM/ } @LOGS ),
         'error logged with the principal name' );
     ok( !( grep { /T0pS3cr3tValue/ } @LOGS ),
         'password never appears in any log line' );
@@ -193,11 +212,44 @@ count(2);
 }
 
 # ===========================================================================
-# 6. provision() with krbPrincipalAttribute: the principal is taken from the
-#    resolved directory entry, never the typed login (GHSA-rjgx)
+# 6. The principal is the uid of the resolved entry, not the typed login
+# ===========================================================================
+{
+    package Lemonldap::NG::Portal::UserDB::Demo;
+    our %demoAccounts;
+    $demoAccounts{alias} = { uid => 'owner', cn => 'Owner', mail => 'o@op.com' };
+    $demoAccounts{nouid} = { cn => 'No uid', mail => 'n@op.com' };
+}
+
+@CALLS = ();
+ok( $op->login('alias'), 'Login with another name than the uid' );
+is( scalar @CALLS, 1, 'one provisioning call' );
+is( $CALLS[0]->{princ}, 'owner@EXAMPLE.COM', 'principal is the resolved uid' );
+count(3);
+
+@CALLS = ();
+@LOGS  = ();
+ok( $op->login('nouid'), 'Login succeeds for an entry without uid' );
+is( scalar @CALLS, 0, 'nothing is provisioned' );
+is( scalar( grep { /^\[warn\].*attribute 'uid' not found/ } @LOGS ),
+    1, 'one warning names the attribute' );
+count(3);
+
+{
+    # _user is the typed login: it is not read from the entry
+    local $plugin->conf->{krbPrincipalAttribute} = '_user';
+    @CALLS = ();
+    ok( $op->login('alias'), 'Login with krbPrincipalAttribute = _user' );
+    is( scalar @CALLS, 0, 'the typed login is refused as a principal' );
+    count(2);
+}
+
+# ===========================================================================
+# 7. provision() with krbPrincipalAttribute: the principal is the variable that
+#    the UserDB exports, never the typed login (GHSA-rjgx)
 # ===========================================================================
 
-# Minimal stand-in for a Net::LDAP::Entry (provision() calls get_value)
+# Minimal stand-in for a Net::LDAP::Entry
 {
     package MockEntry;
     sub new       { my ( $c, %v ) = @_; bless {%v}, $c }
@@ -207,84 +259,73 @@ count(2);
 {
     local $plugin->conf->{krbPrincipalAttribute} = 'krbName';
 
-    # The entry the UserDB resolved wins over the typed login, so a caller who
-    # typed another identity (alternate login attribute, or a second backend)
-    # cannot re-key the typed login's principal.
-    @CALLS = ();
-    my $req_attr = bless {
-        user        => 'attacker',
-        sessionInfo => {},
-        _data       => {
-            password  => 's3cret',
-            ldapentry => MockEntry->new( krbName => 'realowner' ),
-        },
-      },
-      'FakeReq';
-    is( $plugin->provision($req_attr), PE_OK, 'provision PE_OK with attribute' );
-    is( scalar @CALLS, 1, 'one call' );
-    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
-        'principal taken from the resolved entry, not the typed login' );
-    count(3);
+    # What the UserDB exports for the entry that it has resolved
+    no warnings 'redefine';
+    my $exported;
+    local *Lemonldap::NG::Portal::UserDB::Demo::setSessionInfo = sub {
+        $_[1]->{sessionInfo}->{krbName} = $exported if defined $exported;
+        return PE_OK;
+    };
 
-    # The attribute the backend already wrote to sessionInfo is honoured too
-    @CALLS = ();
-    my $req_sess = bless {
-        user        => 'attacker',
-        sessionInfo => { krbName => 'realowner' },
-        _data       => { password => 's3cret' },
-      },
-      'FakeReq';
-    $plugin->provision($req_sess);
-    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
-        'principal from the sessionInfo attribute when there is no entry' );
-    count(1);
+    my $attempt = sub {
+        my ( $sessionInfo, %data ) = @_;
+        @CALLS = ();
+        my $req = bless {
+            user        => 'attacker',
+            sessionInfo => $sessionInfo,
+            data        => { password => 's3cret', %data },
+          },
+          'FakeReq';
+        is( $plugin->provision($req), PE_OK, 'provision returns PE_OK' );
+        count(1);
+        return $req;
+    };
 
-    # The entry exists but did not fetch the attribute (not in exportedVars):
-    # fall back to what the UserDB wrote to sessionInfo, as documented.
-    @CALLS = ();
-    my $req_mixed = bless {
-        user        => 'attacker',
-        sessionInfo => { krbName => 'realowner' },
-        _data       => {
-            password  => 's3cret',
-            ldapentry => MockEntry->new( cn => 'realowner' ),    # no krbName
-        },
-      },
-      'FakeReq';
-    $plugin->provision($req_mixed);
-    is( scalar @CALLS, 1, 'entry lacking the attribute falls back to session' );
-    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
-        'principal from sessionInfo when the entry did not fetch the attribute' );
+    $exported = 'realowner';
+    my $req_attr = $attempt->( {} );
+    is_deeply(
+        \@CALLS,
+        [ { princ => 'realowner@EXAMPLE.COM', pwd => 's3cret' } ],
+        'principal taken from the exported variable, not the typed login'
+    );
+    is_deeply( $req_attr->{sessionInfo}, {},
+        'the session data of the request is left untouched' );
     count(2);
 
-    # A multi-valued attribute (arrayref) is ignored rather than stringified
-    # into a garbage principal.
-    @CALLS = ();
-    my $req_ref = bless {
-        user        => 'attacker',
-        sessionInfo => { krbName => [ 'realowner', 'other' ] },
-        _data       => { password => 's3cret' },
-      },
-      'FakeReq';
-    is( $plugin->provision($req_ref), PE_OK, 'provision PE_OK on a ref value' );
+    # The raw attribute of the entry never wins over the variable that has the
+    # same name in the session, and never replaces it
+    my $entry = MockEntry->new( krbName => 'other' );
+    $attempt->( {}, ldapentry => $entry );
+    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM',
+        'the exported variable wins over the raw attribute' );
+    $exported = undef;
+    $attempt->( {}, ldapentry => $entry );
+    is( scalar @CALLS, 0, 'an attribute that is not exported is ignored' );
+    count(2);
+
+    # A value which was there before the UserDB is asked is not one of the entry
+    $attempt->( { krbName => 'other' } );
+    is( scalar @CALLS, 0, 'a value already in the session data is ignored' );
+    $exported = 'realowner';
+    $attempt->( { krbName => 'other' } );
+    is( $CALLS[0]->{princ}, 'realowner@EXAMPLE.COM', 'or replaced' );
+    count(2);
+
+    # A multi-valued attribute is ignored rather than stringified into a
+    # garbage principal.
+    $exported = [ 'realowner', 'other' ];
+    $attempt->( {} );
     is( scalar @CALLS, 0, 'a multi-valued attribute is not provisioned' );
-    count(2);
+    count(1);
 
     # If the attribute cannot be resolved, provisioning is SKIPPED: it must not
     # silently fall back to the typed login (that was the vulnerability).
-    @CALLS = ();
-    my $req_none = bless {
-        user        => 'attacker',
-        sessionInfo => {},
-        _data       => { password => 's3cret' },
-      },
-      'FakeReq';
-    is( $plugin->provision($req_none),
-        PE_OK, 'provision PE_OK when the attribute is unresolved' );
+    $exported = undef;
+    $attempt->( {} );
     is( scalar @CALLS, 0,
             'no provisioning and no fallback to the typed login when the '
           . 'attribute is unresolved' );
-    count(2);
+    count(1);
 }
 
 clean_sessions();

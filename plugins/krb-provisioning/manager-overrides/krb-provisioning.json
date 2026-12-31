@@ -27,8 +27,13 @@
     },
     "krbPrincipalAttribute": {
       "type": "text",
+      "default": "uid",
+      "documentation": "Exported variable holding the principal name, with the same case (empty means uid); with Active Directory, export and set sAMAccountName. If it is missing or has several values, the user is not provisioned. Users must not be able to write it in their own directory entry."
+    },
+    "krbProvisioningBackends": {
+      "type": "text",
       "default": "",
-      "documentation": "Session attribute holding the principal name. Empty means the login (REMOTE_USER)."
+      "documentation": "Backends allowed to provision, separated by commas or spaces: keys of the choices (Choice) or names of the modules (Combination). Required with Choice or Combination: nothing is provisioned while it is empty. Password changes on the portal are then taken into account at the next password login. Ignored with a single backend."
     },
     "krbPrincipalFormat": {
       "type": "text",
@@ -62,6 +67,7 @@
             "krbServicePrincipal",
             "krbKeytab",
             "krbPrincipalAttribute",
+            "krbProvisioningBackends",
             "krbPrincipalFormat",
             "krbDefaultPolicy",
             "krbConnectTimeout"
@@ -112,6 +118,12 @@
       "fr": "Attribut de session du principal",
       "es": "Atributo de sesión del principal",
       "it": "Attributo di sessione del principal"
+    },
+    "krbProvisioningBackends": {
+      "en": "Backends allowed to provision",
+      "fr": "Backends autorisés à provisionner",
+      "es": "Backends autorizados a aprovisionar",
+      "it": "Backend autorizzati al provisioning"
     },
     "krbPrincipalFormat": {
       "en": "Principal format",
