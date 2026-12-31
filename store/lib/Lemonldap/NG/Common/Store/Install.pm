@@ -204,7 +204,190 @@ sub extractAndValidate {
         );
     }
 
+    # The content of a JSON manager extension must not become code in the files
+    # generated from it. llng-build-manager-files does the same check, but not
+    # the one of LLNG.
+    my @extensions;
+    File::Find::find( {
+            wanted   => sub { push @extensions, $_ if /\.json\z/ and -f $_ },
+            no_chdir => 1,
+        },
+        "$plugin_dir/manager-overrides"
+    ) if -d "$plugin_dir/manager-overrides";
+    for my $file ( sort @extensions ) {
+        my $data = eval {
+            open my $ext, '<', $file or die "$!\n";
+            JSON->new->utf8->decode( do { local $/; <$ext> } );
+        };
+        my $error = $@ || json_extension_error($data) or next;
+        ( my $rel = $file ) =~ s|\A\Q$plugin_dir\E/||;
+        return ( 0, "Manager extension $rel rejected: $error", undef );
+    }
+
     return ( 1, $meta, $plugin_dir );
+}
+
+# Refuse the JSON extensions whose content would become code in the files
+# generated from them, or would break these files. This does not make an
+# extension harmless: it can still set default values of the configuration,
+# including those that name modules or hold expressions.
+#
+# Manager::Build writes the names as they are in Perl and JavaScript, the
+# regexps between slashes, and edits its output with regexps which ignore the
+# limits of the strings. So this is a list of what is accepted, not of what is
+# dangerous. The fields that are not written in code (documentation, lang,
+# unknown ones) are not checked.
+#
+# The same function is in llng-build-manager-files and in Store::Install: each
+# one can be used without the other. Keep them identical (see
+# store/t/05-store-overrides.t).
+#
+# Returns an error, or undef if the extension is acceptable
+sub json_extension_error {
+    my ($data) = @_;
+
+    # __KEY__ is replaced by an expression in conftree.js
+    my $name = qr/\A(?!.*__KEY__)[A-Za-z_][A-Za-z0-9_]*\z/;
+    my $text = qr/\A(?!.*__KEY__)[^\p{Cc}\p{Zl}\p{Zp}"\\]*\z/;
+
+    # No variable, no embedded code, and no escape sequence that Perl could read
+    # differently between slashes ("\c\", "\Q", "\N{}"...)
+    my $regexp = qr{\A(?:
+        [\x20-\x23\x25-\x27\x29-\x3f\x41-\x5b\x5d-\x7e]  # ASCII except $ ( @ \
+      | \$ (?= [|)] | \z )                               # only as an anchor
+      | \@ (?= [][\\] )                                 # can't be an array
+      | \( (?! [?*] )
+      | \(\? (?: [:=!] | <[=!] | i: )
+      | \\ (?: [!-/:-\@\[-`\{-~] | [dDsSwWhHvVRbBAzZtnrf]
+             | x[0-9A-Fa-f]{2} | x\{[0-9A-Fa-f]{1,6}\} )
+    )*+\z}x;
+
+    return 'not a JSON object' unless ref $data eq 'HASH';
+    for my $key (qw(attributes ctrees constants)) {
+        return "$key is not an object"
+          if $data->{$key} and ref $data->{$key} ne 'HASH';
+    }
+
+    # The files that hold the unknown fields are JSON too
+    my $json = JSON->new->canonical->allow_nonref;
+    for my $part ( sort keys %$data ) {
+        my $list = $data->{$part};
+        for my $key ( ref $list eq 'HASH' ? sort keys %$list : '' ) {
+            my $value = $key eq '' ? $list : $list->{$key};
+            return "$part $key: infinite number or invalid text"
+              unless eval { $json->decode( $json->encode($value) ); 1 };
+        }
+    }
+    my @texts;    # [ description, value ]
+
+    my $constants = $data->{constants} || {};
+    for my $key ( sort keys %$constants ) {
+        return "invalid constant name '$key'"
+          unless $key =~ /\APE_[A-Za-z0-9_]+\z/;
+        my $value = $constants->{$key} // '';
+        return "constant $key: the value is not an integer"
+          unless $value =~ /\A(?:0|-?[1-9][0-9]{0,8})\z/ and !ref $value;
+    }
+
+    my $attributes = $data->{attributes} || {};
+    for my $key ( sort keys %$attributes ) {
+        my $attr = $attributes->{$key};
+        return "invalid attribute name '$key'" unless $key =~ $name;
+        return "attribute $key: not an object" unless ref $attr eq 'HASH';
+        my $type = $attr->{type} // 'text';
+        return "attribute $key: type: not a name" unless $type =~ $name;
+        for my $field ( grep { defined $attr->{$_} } qw(test keyTest) ) {
+            my $re = $attr->{$field};
+            return "attribute $key: $field: not a string" if ref $re;
+            return "attribute $key: $field: variable, code or unsupported"
+              . ' sequence in the regexp'
+              unless $re =~ $regexp;
+            return "attribute $key: $field: invalid regexp"
+              unless eval { no warnings 'regexp'; qr/$re/ };
+        }
+        push @texts,
+          map { [ "attribute $key: $_", $attr->{$_} ] }
+          qw(default select msgFail keyMsgFail help get template);
+    }
+
+    my $ctrees = $data->{ctrees} || {};
+    my @specs  = ( [ 'tree', $data->{tree} ] );
+    for my $key ( sort keys %$ctrees ) {
+        return "invalid ctree name '$key'" unless $key =~ $name;
+        push @specs, [ "ctree $key", $ctrees->{$key} ];
+    }
+    my @nodes;    # [ description, list ]
+    for (@specs) {
+        my ( $where, $spec ) = @$_;
+        for ( grep { $_ } ref $spec eq 'ARRAY' ? @$spec : $spec ) {
+            return "$where: not an object" unless ref $_ eq 'HASH';
+            push @nodes, [ $where, $_->{nodes} ] if $_->{nodes};
+        }
+    }
+    while ( my $item = shift @nodes ) {
+        my ( $where, $list ) = @$item;
+        return "$where: the list of nodes is not an array"
+          unless ref $list eq 'ARRAY';
+        for my $node (@$list) {
+            if ( ref $node ne 'HASH' ) {
+                my $leaf = $node // '';
+                return "$where: invalid leaf '$leaf'"
+                  unless $leaf =~ /\A\*?(.*)\z/s and "$1" =~ $name;
+                next;
+            }
+            my $title = $node->{title} // '';
+            return "$where: invalid node title '$title'"
+              unless $title =~ $name;
+            for my $field ( grep { $node->{$_} } qw(form nodes_filter) ) {
+                my $value = $node->{$field};
+                return "$where: node $title: $field: not a name"
+                  unless $value =~ $name;
+            }
+            push @texts, [ "$where: node $title: help", $node->{help} ];
+            push @nodes, map { [ "$where: node $title", $_ ] }
+              grep { $_ } map { $node->{$_} } qw(nodes nodes_cond group);
+        }
+    }
+
+    my $auth = $data->{authPlugin};
+    for my $entry ( ref $auth eq 'ARRAY' ? @$auth : $auth ) {
+        push @texts, [ 'authPlugin', { k => $entry->{k}, v => $entry->{v} } ]
+          if ref $entry eq 'HASH';
+    }
+
+    my @written = @texts;
+    while ( my $item = shift @texts ) {
+        my ( $where, $value ) = @$item;
+        if ( ref $value eq 'HASH' ) {
+            push @texts, map { [ $where, $_ ], [ $where, $value->{$_} ] }
+              sort keys %$value;
+        }
+        elsif ( ref $value eq 'ARRAY' ) {
+            push @texts, map { [ $where, $_ ] } @$value;
+        }
+        elsif ( ref $value ) {
+            return "$where: boolean, use 0 or 1";
+        }
+        elsif ( defined $value and $value !~ $text ) {
+            return "$where: line break, control character, double quote,"
+              . ' backslash or __KEY__ in a text';
+        }
+    }
+
+    # Manager::Build removes the quotes of some booleans and numbers. The values
+    # of a default hash become a list there, but not its sub-hashes
+    for (@written) {
+        my ( $where, $value ) = @$_;
+        $value = [ { map { $_ => undef } keys %$value }, values %$value ]
+          if $where =~ /: default\z/ and ref $value eq 'HASH';
+        my $written = $json->encode($value);
+        $written =~ s/"(true|false)"/$1/sg;
+        $written =~ s/:\s*"(\d+)"\s*(["\}])/:$1$2/sg;
+        return "$where: 'true' or 'false' as a key, or number with leading"
+          . ' zeros or non-ASCII digits'
+          unless eval { $json->decode($written); 1 };
+    }
+    return;
 }
 
 # Install files from extracted plugin directory
