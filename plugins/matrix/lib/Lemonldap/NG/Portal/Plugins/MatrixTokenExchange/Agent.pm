@@ -38,6 +38,16 @@ sub request {
     return $response || $self->_failure( $request, $@ || 'no answer' );
 }
 
+# Recent versions of LWP already refuse to leave https. Without a certificate,
+# nothing would tell who answers.
+sub redirect_ok {
+    my ( $self, $request, $response ) = @_;
+    return 0
+      if $response->request->uri->scheme eq 'https'
+      and ( $request->uri->scheme // '' ) ne 'https';
+    return $self->SUPER::redirect_ok( $request, $response );
+}
+
 sub _failure {
     my ( $self, $request, $error ) = @_;
     $error =~ s/ at .* line \d+.*//s;
@@ -85,9 +95,12 @@ sub _pin {
     die "no checked address to connect to\n"
       unless $ip =~ /\A$byte(?:\.$byte){3}\z/;
 
-    # The certificate is still the one of the name
+    # The certificate is still the one of the name: the host of the URL, or the
+    # Matrix name when an SRV record gave that host. SNI is not for addresses.
     my $name = $cnf->{SSL_hostname} // $cnf->{PeerHost};
     $cnf->{SSL_verifycn_name} //= $name if defined $name;
+    $cnf->{SSL_hostname} = ''
+      if ( $cnf->{SSL_hostname} // '' ) =~ /\A[\d.]+\z/;
     $cnf->{PeerHost} = $ip;
 
     my $end  = $LWPx::Protocol::http_paranoid::TOO_LATE;

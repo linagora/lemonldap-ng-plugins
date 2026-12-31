@@ -2,6 +2,7 @@ use warnings;
 use strict;
 use Test::More;
 use File::Temp qw(tempdir tempfile);
+use Hash::MultiValue;
 use IO::Select;
 use IO::Socket::IP;
 use Net::DNS;
@@ -27,6 +28,8 @@ my %checked = (
     'rebind4.example' => '198.51.100.7',    # TEST-NET-2, never contacted
     'rebind6.example' => '198.51.100.7',
     'mapped.example'  => '198.51.100.7',
+    'srv.example'     => '127.0.0.1',
+    'private.example' => '10.0.0.5',
 
     # An answer for an IPv6 literal must not make it acceptable
     map { $_ => '127.0.0.1' }
@@ -38,6 +41,7 @@ my %system = (
     'rebind4.example' => '127.0.0.1',
     'rebind6.example' => '::1',
     'mapped.example'  => '::ffff:127.0.0.1',
+    'srv.example'     => '127.0.0.1',
 );
 
 {
@@ -100,6 +104,7 @@ my ($otherCrt)    = makeCert('other.example');
 
 # One server for: http on IPv4, http on IPv6, https on IPv4
 my ( $hitFh, $hitFile ) = tempfile( UNLINK => 1 );
+my ( $nameFh, $nameFile ) = tempfile( UNLINK => 1 );    # Host header and SNI
 my %listen = (
     http  => [ '127.0.0.1', 0 ],
     http6 => [ '::1',       0 ],
@@ -155,11 +160,15 @@ sub serve {
         ) or return;
         $peer = $client->peer_certificate('commonName') // '';
     }
-    my $path = '';
+    my ( $path, $token, $host ) = ( '', '', '' );
     while ( my $line = <$client> ) {
-        $path = $1 if $line =~ m{^GET ([^ ?]*)};
+        ( $path, $token ) = ( $1, $2 // '' )
+          if $line =~ m{^GET ([^ ?]*)(?:\?access_token=(\S*))?};
+        $host = $1 if $line =~ /^Host: *(.*?)\r?\n$/i;
         last       if $line =~ /^\r?\n$/;
     }
+    syswrite $nameFh, "$host "
+      . ( $listen{$name}->[1] ? $client->get_servername // '' : '' ) . "\n";
     if ( $path eq '/drip' ) {
         syswrite( $client, "HTTP/1.1 200 OK\r\nX-Drip: " );
         while ( syswrite( $client, 'x' ) ) {
@@ -174,6 +183,11 @@ sub serve {
     $header = "Transfer-Encoding: $evil\r\n"              if $path eq '/te';
     ( $status, $header ) = ( '302 Found', "Location: $1\r\n" )
       if $path =~ m{^/to/(.*)};
+    if ( $path =~ m{/openid/userinfo$} ) {
+        $body = '{"sub":"@alice:good.example"}';
+        ( $status, $header ) = ( '302 Found', "Location: https://$1/\r\n" )
+          if $token =~ /^to-(.*)/;
+    }
     print $client "HTTP/1.1 $status\r\nConnection: close\r\n"
       . ( $path eq '/type' ? "Content-Type: $evil" : 'Content-Type: application/jwt' )
       . "\r\n$header"
@@ -438,9 +452,97 @@ sub testLog {
     }
 }
 
+# Host header and SNI of the last request
+sub lastNames {
+    open my $fh, '<', $nameFile or die $!;
+    my @l = <$fh>;
+    chomp @l;
+    return $l[-1];
+}
+
+# An SRV record gives an address, never the name of the certificate
+sub testSrv {
+    my ( $new, $filter ) = @_;
+    my @ca    = ( SSL_ca_file => $crt );
+    my $ua    = $new->( {@ca} );
+    my $check = sub {
+        my ( $ua, $name, $target, $token ) = @_;
+        my $plugin = exchange( {} );
+        $plugin->dnsResolver( T::Srv->new( $target, $port{https} ) );
+        my ( $url, $srvUrl ) = $plugin->_dnsResolve($name);
+        my $before = hits();
+        my $sub =
+          $plugin->validateMatrixToken( $url, $token || 'x', $ua, $srvUrl );
+        return ( $sub, hits() - $before );
+    };
+
+    my ( $sub, $hits ) = $check->( $ua, 'good.example', 'srv.example' );
+    is( $sub, '@alice:good.example', 'certificate of the Matrix name' );
+    is( lastNames(), 'good.example good.example',
+        'the Host header and SNI are the Matrix name' );
+
+    ( $sub, $hits ) = $check->( $ua, 'victim.example', 'good.example' );
+    is( $sub, undef, 'certificate of the SRV target only: refused' );
+
+    # The address of the target is checked as any other
+    foreach my $target ( $filter ? qw(private.example rebind4.example) : () ) {
+        ( $sub, $hits ) = $check->( $ua, 'good.example', $target );
+        is( $sub,  undef, "SRV target $target is refused" );
+        is( $hits, 0,     "SRV target $target: no connection" );
+    }
+
+    # The Matrix name must not certify the host of a redirect
+    foreach my $host (qw(wrong.example good.example)) {
+        ( $sub, $hits ) = $check->(
+            $ua, 'good.example', 'srv.example', "to-$host:$port{https}"
+        );
+        is( $sub,  undef, "redirect to $host is refused" );
+        is( $hits, 1,     "redirect to $host is not followed" );
+    }
+
+    # Nor may it stay on the shared agent
+    accepted( $ua, "https://good.example:$port{https}/", 'then, its own name' );
+    refused( $ua, "https://wrong.example:$port{https}/", 'then, another name' );
+    is( $ua->ssl_opts('SSL_verifycn_name'), undef, 'agent left untouched' );
+
+    ( $sub, $hits ) = $check->(
+        $new->( { @ca, verify_hostname => 0 } ),
+        'victim.example', 'good.example'
+    );
+    is( $sub, '@alice:good.example', 'verify_hostname = 0 is still obeyed' );
+}
+
+sub testDowngrade {
+    my ($new) = @_;
+    my $ua = $new->( { SSL_ca_file => $crt } );
+
+    # What LWP did before it had this option
+    $ua->{allow_downgrade} = 1;
+    my $good = "good.example:$port{https}/";
+    accepted( $ua, "https://$good" . "to/https://$good", 'https to https' );
+    refused( $ua, "https://$good" . "to/http://good.example:$port{http}/",
+        'https to http', 1 );
+
+    $ua = $new->( { SSL_ca_file => $crt, verify_hostname => 0 } );
+    accepted( $ua, "https://127.0.0.1:$port{https}/", 'an address' );
+    is( lastNames(), "127.0.0.1:$port{https} ", 'no SNI for an address' );
+}
+
 require Lemonldap::NG::Portal::Main;
 require Lemonldap::NG::Portal::Plugins::MatrixTokenExchange;
 {
+
+    # One SRV record for every name
+    package T::Srv;
+    sub new { my ( $c, @srv ) = @_; return bless [@srv], $c }
+
+    sub query {
+        my ( $self, $name ) = @_;
+        my $packet = Net::DNS::Packet->new( $name, 'SRV' );
+        $packet->push( answer =>
+              Net::DNS::RR->new("$name 60 SRV 0 0 $self->[1] $self->[0]") );
+        return $packet;
+    }
 
     package T::Exchange;
     our @ISA = ('Lemonldap::NG::Portal::Plugins::MatrixTokenExchange');
@@ -473,6 +575,8 @@ my %agents = (
 foreach my $name ( sort keys %agents ) {
     subtest "addresses, $name" => sub { testAddresses( $agents{$name}, 1 ) };
     subtest "TLS, $name"       => sub { testTls( $agents{$name} ) };
+    subtest "SRV, $name"       => sub { testSrv( $agents{$name}, 1 ) };
+    subtest "downgrade, $name" => sub { testDowngrade( $agents{$name} ) };
     subtest "other protections, $name" => sub {
         testSchemes( $agents{$name}, 1 );
         testRanges( $agents{$name} );
@@ -485,6 +589,9 @@ foreach my $name ( sort keys %agents ) {
 subtest 'TLS, default agent of the library' => sub {
     testTls( sub { exchange(@_)->ua } );
     testConf( sub { exchange(@_)->ua } );
+};
+subtest 'SRV, default agent of the library' => sub {
+    testSrv( sub { exchange(@_)->ua } );
 };
 subtest 'CA of lwpOpts, without lwpSslOpts' => sub {
     local %conf = ( lwpOpts => { ssl_opts => { SSL_ca_file => $crt } } );
@@ -500,7 +607,12 @@ subtest 'parameters of the caller in the logs' => sub {
     local *T::Exchange::oidc = sub { return bless {}, 'T::Oidc' };
     my $opts = {};
     local *T::Oidc::rpOptions = sub { return { rp => $opts } };
-    local *T::Req::param      = sub { return $evil };
+    local *T::Req::param = sub {
+        my ( $self, $name ) = @_;
+        return $name =~ /^(?:client_id|scope)$/ ? undef : $evil;
+    };
+    local *T::Req::parameters =
+      sub { return Hash::MultiValue->new( scope => 'openid' ) };
     local *T::Req::data       = sub { return {} };
     my $req = bless {}, 'T::Req';
     $plugin->validateAudience( $req, 'rp', { audience => $evil } );

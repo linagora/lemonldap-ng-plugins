@@ -90,13 +90,43 @@ sub _guardUa {
     return $ua;
 }
 
+# Agent for a server found by an SRV record: the address comes from the DNS,
+# which nothing authenticates, but the certificate must be the one of the Matrix
+# name. That name only holds for this connection, so redirects are not followed;
+# the specification has none here. To be used for a single request.
+sub _srvUa {
+    my ( $self, $ua, $name ) = @_;
+    $ua = $self->_guardUa( $ua->clone );
+
+    # Never shared with the original agent, whatever clone() does
+    $ua->{ssl_opts} = {
+        %{ $ua->{ssl_opts} || {} },
+        SSL_hostname      => $name,
+        SSL_verifycn_name => $name,
+    };
+    $ua->max_redirect(0);
+    return $ua;
+}
+
 # GET a small JSON document. A truncated, oversized or compressed answer is
 # replaced by an error response, so that callers handle it as any other HTTP
 # failure. The content of a successful response is to be read as is, never
 # through decoded_content, which would decompress it in memory.
+#
+# $srvUrl is the base URL of the SRV target to connect to, if any. The host of
+# $url stays the one to authenticate.
 sub _getDocument {
-    my ( $self, $ua, $url ) = @_;
-    my $resp = $ua->get( $url, 'Accept-Encoding' => 'identity' );
+    my ( $self, $ua, $url, $srvUrl ) = @_;
+    my ( $target, @headers ) = ($url);
+    if ($srvUrl) {
+        my ( $name, $path ) = $url =~ m{\Ahttps://([^/:]+)(?::\d+)?/(.*)\z}s
+          or return HTTP::Response->new( 500, 'Bad URL for an SRV target' );
+        $ua = $self->_srvUa( $ua, $name );
+        ( $target = $srvUrl ) =~ s{/*\z}{/$path};
+        @headers = ( Host => $name );
+    }
+    my $resp =
+      $ua->get( $target, 'Accept-Encoding' => 'identity', @headers );
     return $resp unless $resp->is_success;
 
     my $ce = $resp->header('Content-Encoding') // '';
@@ -156,6 +186,11 @@ sub _parseServerName {
 # MATRIX SERVER RESOLUTION
 #
 # main method: serverResolve
+#
+# The host of the returned URL is always the name that the certificate must
+# match. When an SRV record gives another host to connect to, its URL is the
+# second value: a caller that ignores it may fail to connect, but never trusts a
+# name chosen by the DNS.
 
 sub serverResolve {
     my ( $self, $name, $ua ) = @_;
@@ -252,7 +287,13 @@ sub _dnsResolve {
     # found by resolving an SRV record for _matrix._tcp.<hostname>
     @res = $self->dnsSrvResolve("_matrix._tcp.$name") unless @res;
 
-    return ( wantarray ? @res : shift(@res) ) if @res;
+    # "The target server must present a valid certificate for <hostname>", not
+    # for the SRV target
+    if (@res) {
+        my ($port) = $res[0] =~ m{:(\d+)/\z};
+        my $url = "https://$name:$port/";
+        return wantarray ? ( $url, $res[0] ) : $url;
+    }
 
     # If the /.well-known request returned an error response, and the
     # SRV record was not found, an IP address is resolved using CNAME,
@@ -268,6 +309,7 @@ sub _dnsResolve {
     }
 }
 
+# URLs of the SRV targets: where to connect, not which name to authenticate
 sub dnsSrvResolve {
     my ( $self, $name ) = @_;
     my $reply = $self->dnsResolver->query( $name, 'SRV' );
@@ -303,13 +345,13 @@ sub dnsSrvResolve {
 # main method: validateMatrixToken
 
 sub validateMatrixToken {
-    my ( $self, $matrixBaseUrl, $accessToken, $ua ) = @_;
+    my ( $self, $matrixBaseUrl, $accessToken, $ua, $srvUrl ) = @_;
     $ua ||= $self->ua;
     $matrixBaseUrl =~ s#/+$##;
     my $server = $self->_logExcerpt($matrixBaseUrl);
     my $resp   = $self->_getDocument( $ua,
         "$matrixBaseUrl/_matrix/federation/v1/openid/userinfo?"
-          . build_urlencoded( access_token => $accessToken ) );
+          . build_urlencoded( access_token => $accessToken ), $srvUrl );
     if ( $resp->is_success ) {
         my $content = eval { JSON::from_json( $resp->content ) };
         if ($@) {
@@ -361,15 +403,16 @@ Lemonldap::NG::Common::Matrix - Library to interact with Matrix servers
     #
     # Server resolution
     #
-    my $baseUrl = $self->serverResolve('matrix.org');
-    # Gives: https://matrix-federation.matrix.org.cdn.cloudflare.net:8443/
+    my ( $baseUrl, $srvUrl ) = $self->serverResolve('matrix.org');
+    # Gives: https://matrix-federation.matrix.org:443/
     #
     # Token validation
     #
-    my $subject = $self->validateMatrixToken( $baseUrl, 'federationToken' );
+    my $subject =
+        $self->validateMatrixToken( $baseUrl, 'federationToken', undef, $srvUrl );
     # or
     my ( $subject, $username, $domain) =
-        $self->validateMatrixToken( $baseUrl, 'federationToken' );
+        $self->validateMatrixToken( $baseUrl, 'federationToken', undef, $srvUrl );
     # Gives the Matrix address of this user
 
 
@@ -390,11 +433,16 @@ be between 1 and 65535. A malformed name is logged and returns C<undef>.
 
 An optional second argument is the L<LWP::UserAgent> to use instead of C<ua>.
 
+In list context, a second value is returned when the server was found by an SRV
+record: the URL of the SRV target, to be given to C<validateMatrixToken>. The
+first one keeps the Matrix name, which the certificate must match.
+
 =head2 validateMatrixToken
 
 Verify the given "federation token" and return the matrix address.
 
-An optional third argument is the L<LWP::UserAgent> to use instead of C<ua>.
+An optional third argument is the L<LWP::UserAgent> to use instead of C<ua>, and
+an optional fourth one the second value returned by C<serverResolve>.
 
 The "federation token" isn't the Matrix C<access_token> but a token that user
 can get by calling C</_matrix/client/v3/user/$USER_ID/openid/request_token>

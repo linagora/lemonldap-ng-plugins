@@ -1,11 +1,66 @@
 package Lemonldap::NG::Portal::Plugins::MatrixTokenExchange;
 
 use strict;
+use JSON ();
 use Mouse;
+use Plack::Util;
+use Lemonldap::NG::Portal::Main::Constants qw(PE_SENDRESPONSE);
 
 extends 'Lemonldap::NG::Portal::Lib::OIDCTokenExchange';
 
 with 'Lemonldap::NG::Common::Matrix';
+
+# A refusal decided by _checkTarget() is final: send it, do not try the other
+# plugins
+sub tokenExchange {
+    my ( $self, $req, $rp ) = @_;
+    delete $req->data->{matrixRefusal};
+
+    # LLNG older than 2.24 rotates the new refresh token at once, then returns
+    # the replaced one, which no longer works. The new one would stay in the
+    # store after a refusal. The rotation starts at the first refresh instead.
+    my $rotation  = 'oidcRPMetaDataOptionsRefreshTokenRotation';
+    my $rpOptions = $self->oidc->rpOptions;
+    my $audience  = scalar $req->param('audience') || '';
+    my ($target)  = grep {
+        length $audience
+          and ( $rpOptions->{$_}->{oidcRPMetaDataOptionsClientID} // '' ) eq
+          $audience
+    } keys %$rpOptions;
+    my $opts = $rpOptions->{ $target // $rp };
+    local $opts->{$rotation} = 0
+      if $opts->{$rotation} and !$self->can('_grantedScope');
+
+    my $res   = $self->SUPER::tokenExchange( $req, $rp );
+    my $error = delete $req->data->{matrixRefusal};
+    unless ($error) {
+        $self->_dropRefusedToken( $req->response ) if $res == PE_SENDRESPONSE;
+        return $res;
+    }
+    $req->response( $self->oidc->sendOIDCError( $req, $error, 400 ) );
+    return PE_SENDRESPONSE;
+}
+
+# LLNG older than 2.24 creates the refresh token first, and adds it even to an
+# error response: neither the answer nor the session must keep it
+sub _dropRefusedToken {
+    my ( $self, $res ) = @_;
+    return if $self->can('_grantedScope') or !$res or $res->[0] == 200;
+
+    my $json = eval { JSON::from_json( $res->[2]->[0] ) };
+    return unless ref $json eq 'HASH';
+    my $id = delete $json->{refresh_token} or return;
+    my $body = JSON::to_json($json);
+    utf8::downgrade( $body, 1 );
+    $res->[2] = [$body];
+    Plack::Util::header_set( $res->[1], 'Content-Length', length $body );
+
+    # Not getRefreshToken(), which would leave the local cache
+    my $session = $self->oidc->getOpenIDConnectSession( $id, 'refresh_token' )
+      or return;
+    $self->logger->error('Unable to remove the refresh token of a refusal')
+      unless $session->remove;
+}
 
 sub validateAudience {
     my ( $self, $req, $rp, $target, $requestedTokenType ) = @_;
@@ -21,6 +76,8 @@ sub validateAudience {
               . $self->_logExcerpt( $target->{audience} ) );
         return 0;
     }
+
+    return 0 unless $self->_checkParameters( $req, $rp, $target );
 
     # Matrix OpenID tokens are handed to widgets and integration managers, so
     # without a client secret anyone holding one could exchange it. Neither the
@@ -91,6 +148,7 @@ sub validateAudience {
         return 0;
     }
     $req->data->{matrixMailMapping} = $mailMapping;
+    $req->data->{matrixTargetRp}    = $target->{rp};
 
     # The internal allowlist is only for explicitly listed servers. A server
     # accepted through "*" is chosen by the caller; applying the allowlist to
@@ -99,6 +157,51 @@ sub validateAudience {
       $listed
       ? ( $opts->{oidcRPMetaDataOptionsTokenXMatrixInternalHosts} // '' )
       : '';
+    return 1;
+}
+
+# Refuse ambiguous requests, whatever the version of LLNG. Nothing is issued yet
+# when this is called.
+sub _checkParameters {
+    my ( $self, $req, $rp, $target ) = @_;
+
+    # RFC 6749 section 3.2: no parameter may be repeated, except these two
+    # (RFC 8693 section 2.1).
+    #
+    # keys() repeats the names. A public client gets here without any secret:
+    # do not look up each name, param() reads all of them each time.
+    my %seen;
+    foreach my $name ( $req->parameters->keys ) {
+        next if $name =~ /\A(?:audience|resource)\z/;
+        next unless $seen{$name}++;
+        $self->userLogger->warn( 'Matrix token exchange refused: repeated '
+              . $self->_logExcerpt($name) );
+        return 0;
+    }
+
+    # RFC 6749 section 3.3: scopes are ASCII. A no-break space stuck to a name
+    # escapes the scope rules, but a resource server may split on it.
+    if ( ( scalar $req->param('scope') // '' ) =~ /[^\x20-\x7E\t\r\n]/ ) {
+        $self->userLogger->warn('Matrix token exchange refused: bad scope');
+        return 0;
+    }
+
+    # The tokens must belong to the RP whose rules are evaluated.
+    foreach my $check (
+        [ client_id => $rp,           scalar $req->param('client_id') ],
+        [ audience  => $target->{rp}, $target->{audience} ],
+      )
+    {
+        my ( $name, $owner, $value ) = @$check;
+        next unless defined $value and length $value;
+        my $expected =
+          $self->oidc->rpOptions->{$owner}->{oidcRPMetaDataOptionsClientID};
+        next if defined $expected and $value eq $expected;
+        $self->userLogger->warn( "Matrix token exchange refused: $name "
+              . $self->_logExcerpt($value)
+              . " is not the one of $owner" );
+        return 0;
+    }
     return 1;
 }
 
@@ -196,7 +299,7 @@ sub getUid {
 
     my $ua = $self->_paranoidUa( $req->data->{matrixInternalHosts} );
     my $serverName     = $req->param('subject_issuer');
-    my $subject_issuer = $self->serverResolve( $serverName, $ua );
+    my ( $subject_issuer, $srvUrl ) = $self->serverResolve( $serverName, $ua );
     unless ($subject_issuer) {
         $self->logger->debug(
             "Unable to resolve Matrix server "
@@ -206,10 +309,12 @@ sub getUid {
 
     $self->logger->debug(
         "Token exchange asked for a Matrix token on "
-          . $self->_logExcerpt($subject_issuer) );
+          . $self->_logExcerpt($subject_issuer)
+          . ( $srvUrl ? ' at ' . $self->_logExcerpt($srvUrl) : '' ) );
 
     my ( $matrixSub, $uid, $domain ) =
-      $self->validateMatrixToken( $subject_issuer, $subjectToken, $ua );
+      $self->validateMatrixToken( $subject_issuer, $subjectToken, $ua,
+        $srvUrl );
 
     unless ($matrixSub) {
         $self->logger->debug( "Matrix token rejected by "
@@ -262,7 +367,81 @@ sub getUid {
               . ' refused by userControl' );
         return 0;
     }
-    return $login;
+    return $self->_checkTarget( $req, $login ) ? $login : 0;
+}
+
+# Apply the access rule and the scope rules of the target. LLNG 2.24 does it in
+# the parent class, the previous versions issue the tokens without them: do the
+# same here for these, where the user is known but nothing is issued yet.
+#
+# The rules see what the parent class reads from the user database, not an SSO
+# session: authenticationLevel is the one of the authentication module of the
+# portal.
+sub _checkTarget {
+    my ( $self, $req, $uid ) = @_;
+    return 1 if $self->can('_grantedScope');
+    my $targetRp = $req->data->{matrixTargetRp};
+
+    $req->user($uid);
+    $req->steps( [
+            'getUser',        'setAuthSessionInfo',
+            'setSessionInfo', $self->p->groupsAndMacros,
+            'setLocalGroups'
+        ]
+    );
+    if ( $self->p->process($req) ) {
+        $self->userLogger->warn( 'Matrix token exchange: unable to find user '
+              . $self->_logExcerpt($uid) );
+        return 0;
+    }
+    my $userData = $req->sessionInfo;
+
+    my $rule = $self->oidc->rpRules->{$targetRp};
+    if ( $rule
+        and !$rule->( $req, { %$userData, _oidc_grant_type => 'tokenexchange' } )
+      )
+    {
+        $self->userLogger->warn( 'Matrix token exchange: user '
+              . $self->_logExcerpt($uid)
+              . " is not authorized to access $targetRp" );
+
+        # RFC 8693 section 2.2.2, same choice as LLNG 2.24
+        $req->data->{matrixRefusal} =
+          ( grep { defined and length } $req->param('audience'),
+            $req->param('resource') ) ? 'invalid_target' : 'invalid_request';
+        return 0;
+    }
+
+    # The parent class creates the refresh token before the core checks this
+    unless ( $self->oidc->rpOptions->{$targetRp}
+        ->{oidcRPMetaDataOptionsAllowOffline} )
+    {
+        $self->userLogger->warn( 'Matrix token exchange: offline access is not'
+              . " allowed for $targetRp" );
+        $req->data->{matrixRefusal} = 'invalid_grant';
+        return 0;
+    }
+
+    my $scope = scalar $req->param('scope');
+    $scope = 'openid' unless defined $scope and $scope =~ /\S/;
+    $req->userData($userData);
+    $scope = $self->oidc->getScope( $req, $targetRp, $scope );
+
+    # "0" is refused too: the parent class would replace it by "openid"
+    unless ($scope) {
+        $self->userLogger->warn( 'Matrix token exchange: no requested scope can'
+              . ' be granted to '
+              . $self->_logExcerpt($uid)
+              . " for $targetRp" );
+        $req->data->{matrixRefusal} = 'invalid_scope';
+        return 0;
+    }
+
+    # The parent class reads the scope from the request, and loads the user
+    # again. The hooks of getScope() needed sessionInfo.
+    $req->set_param( scope => $scope );
+    $req->sessionInfo( {} );
+    return 1;
 }
 
 1;
