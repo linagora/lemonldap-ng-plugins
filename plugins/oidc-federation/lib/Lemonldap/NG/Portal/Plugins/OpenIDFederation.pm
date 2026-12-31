@@ -11,7 +11,10 @@ use Lemonldap::NG::Portal::Main::Constants qw(
 
 our $VERSION = '2.21.0';
 
-extends 'Lemonldap::NG::Portal::Lib::OIDCPlugin';
+extends qw(
+  Lemonldap::NG::Portal::Lib::OIDCPlugin
+  Lemonldap::NG::Common::Conf::AccessLib
+);
 
 with 'Lemonldap::NG::Portal::Lib::OpenIDFederation';
 
@@ -21,6 +24,23 @@ use constant hook => {
     oidcGotRegistrationRequest => 'federationRegistrationCheck',
     oidcRegisterClient         => 'federationRegisterClient',
 };
+
+# How long an RP resolved on the fly is kept, and how much longer if it can not
+# be checked again because too many resolutions are running (seconds)
+use constant RP_TTL   => 3600;
+use constant RP_GRACE => 900;
+
+# Last configuration given for each entity ID
+has _resolvedRPs => ( is => 'rw', default => sub { {} } );
+
+# Needed by AccessLib to read the saved configuration
+has configStorage => (
+    is      => 'ro',
+    lazy    => 1,
+    default => sub {
+        $_[0]->{p}->HANDLER->localConfig->{configStorage};
+    }
+);
 
 # Cached trust anchors parsed from config
 has trustAnchors => (
@@ -171,8 +191,9 @@ sub fetchEndpoint {
         return $self->p->sendError( $req, 'Missing sub parameter', 400 );
     }
 
-    # Find the RP by matching its client_id or entity_id
-    my $rp = $self->_findRPByEntityId($subject);
+    # Only the subordinates given by listEndpoint: the client_id of another RP
+    # is an unknown entity
+    my $rp = $self->_subordinates->{$subject};
     unless ($rp) {
         return $self->p->sendError( $req, 'Unknown entity', 404 );
     }
@@ -222,17 +243,8 @@ sub fetchEndpoint {
 sub listEndpoint {
     my ( $self, $req ) = @_;
 
-    my @entities;
-
-    # List all known RPs that have federation entity IDs
-    my $rp_options = $self->oidc->rpOptions;
-    for my $rp ( keys %$rp_options ) {
-        my $entity_id =
-          $rp_options->{$rp}->{oidcRPMetaDataOptionsFederationEntityId};
-        push @entities, $entity_id if $entity_id;
-    }
-
-    return $self->p->sendJSONresponse( $req, \@entities );
+    return $self->p->sendJSONresponse( $req,
+        [ sort keys %{ $self->_subordinates } ] );
 }
 
 ### HOOKS
@@ -256,6 +268,26 @@ sub resolveRPFromFederation {
     return PE_OK unless $self->isSecureUrl($client_id);
     my $id = $self->_logExcerpt($client_id);
 
+    # Without TTL, the core never asks again for a client that is not found,
+    # and one failure, or a lack of free slot, would block it until the next
+    # reload. Failures are cached by resolveTrustChain. The core also keeps the
+    # previous answer and would give it again after a failure with a TTL.
+    $config->{ttl} = 1;
+    my $previous = delete $self->_resolvedRPs->{$client_id};
+    delete $self->oidc->config_info->{$client_id}
+      if $self->oidc->can('config_info');
+
+    # The core searches the configured RPs by client_id only. One that declares
+    # this entity ID is the decision of the administrator, with its access rule
+    # and its activation: do not build a second one beside it.
+    if ( my $rp = $self->_declaredRP($client_id) ) {
+        $self->logger->error( "Federation: $id is declared by the RP "
+              . $self->_logExcerpt($rp)
+              . " under another client_id or is not active; refusing to "
+              . 'resolve it' );
+        return PE_OK;
+    }
+
     $self->logger->debug(
         "Attempting federation trust chain resolution for $id");
 
@@ -268,6 +300,19 @@ sub resolveRPFromFederation {
             "Trust chain resolution failed for $id: "
               . $self->_logExcerpt($@) );
         return PE_OK;
+    }
+
+    # Anybody can take all the slots: this must not disconnect the RPs that were
+    # already accepted. A failed resolution, on the contrary, always counts.
+    if ( !$chain and $self->_noSlot and $previous ) {
+        if ( time < $previous->{expire} ) {
+            $self->logger->notice("Keeping the previous resolution of $id");
+            $self->_resolvedRPs->{$client_id} = $previous;
+            $config->{confKey}                = $previous->{confKey};
+            $config->{options}                = { %{ $previous->{options} } };
+            $config->{ttl}                    = 10;
+            return PE_OK;
+        }
     }
     return PE_OK unless $chain;
 
@@ -305,7 +350,7 @@ sub resolveRPFromFederation {
     for my $uri ( @{ $rp_metadata->{redirect_uris} || [] } ) {
         next if $self->_validRedirectScheme($uri);
         $self->logger->error(
-            "Federation: refusing a redirect_uri with a non-https scheme ("
+            "Federation: refusing a redirect_uri which is not a https URL ("
               . $self->_logExcerpt($uri) . ")"
         );
         return PE_OK;
@@ -314,22 +359,18 @@ sub resolveRPFromFederation {
     # Build a virtual RP configuration
     my $confKey = $self->_federationConfKey($client_id);
 
-    # Never overwrite another entity's runtime or configured RP entry that
-    # shares this key: the key is now injective, but an admin-configured RP
-    # could still occupy it (GHSA-55pg).
-    my $existing = $self->oidc->rpOptions->{$confKey}
-      || ( $self->conf->{oidcRPMetaDataOptions} || {} )->{$confKey};
-    if ( ref $existing eq 'HASH' ) {
-        my $owner = $existing->{oidcRPMetaDataOptionsFederationEntityId} || '';
-        my $cid   = $existing->{oidcRPMetaDataOptionsClientID}           || '';
-        if ( $owner ne $client_id and $cid ne $client_id ) {
-            $self->logger->error(
-                    "Federation: confKey "
-                  . $self->_logExcerpt($confKey)
-                  . " already in use "
-                  . "by another entity; refusing to resolve $id" );
-            return PE_OK;
-        }
+    # The RPs saved since the last reload count too. Without the database, rely
+    # on the configuration in use, as the core does for the other RPs.
+    if (
+        my $conflict = $self->_federationRegistrationConflict(
+            $client_id, $self->_knownRPs( $self->_savedConf )
+        )
+      )
+    {
+        $self->logger->error( "Federation: $id conflicts with existing RP "
+              . $self->_logExcerpt($conflict)
+              . '; refusing to resolve it' );
+        return PE_OK;
     }
 
     $config->{confKey} = $confKey;
@@ -343,7 +384,7 @@ sub resolveRPFromFederation {
         oidcRPMetaDataOptionsAccessTokenSignAlg =>
           $rp_metadata->{access_token_signed_response_alg} || 'RS256',
         oidcRPMetaDataOptionsDisplayName =>
-          $rp_metadata->{client_name} || $client_id,
+          $self->_displayName( $rp_metadata->{client_name}, $client_id ),
         oidcRPMetaDataOptionsFederationEntityId => $client_id,
     };
 
@@ -374,7 +415,19 @@ sub resolveRPFromFederation {
           $grants{'refresh_token'} ? 1 : 0;
     }
 
-    $config->{ttl} = 3600;    # Cache for 1 hour
+    # Never beyond the statements it comes from. An "exp" just passed is still
+    # accepted, and the core would take 0 for "no limit".
+    my $now = time;
+    my ($expire) = sort { $a <=> $b } $now + RP_TTL + RP_GRACE,
+      grep { $_ } map { $_->{exp} } @$chain;
+    my $left = int( $expire - $now );
+    $config->{ttl} = $left > RP_TTL ? RP_TTL : $left > 1 ? $left : 1;
+    $self->_resolvedRPs->{$client_id} = {
+        confKey => $confKey,
+        options => { %{ $config->{options} } },
+        expire  => $expire,
+    };
+    $self->_trimCache( $self->_resolvedRPs );
 
     return PE_OK;
 }
@@ -433,6 +486,20 @@ sub federationRegistrationCheck {
         return PE_ERROR;
     }
 
+    # The core refuses them in the request only (#3892), and these values are
+    # saved too: they would be expanded when the configuration is loaded.
+    if (
+        $self->_hasPlaceholders(
+            [ $entity_id, $rp_metadata, $chain->[0]->{jwks} ]
+        )
+      )
+    {
+        $self->logger->error(
+            "Federation registration for $id holds a configuration placeholder"
+        );
+        return PE_ERROR;
+    }
+
     if ( my $conflict = $self->_federationRegistrationConflict($entity_id) ) {
         $self->logger->error(
 "Federation registration for $id conflicts with existing RP $conflict"
@@ -444,8 +511,8 @@ sub federationRegistrationCheck {
     # policy-applied chain values so the response and the saved RP agree.
     $client_metadata->{redirect_uris} =
       $rp_metadata->{redirect_uris};
-    $client_metadata->{client_name} = $rp_metadata->{client_name}
-      || $entity_id;
+    $client_metadata->{client_name} =
+      $self->_displayName( $rp_metadata->{client_name}, $entity_id );
     $client_metadata->{id_token_signed_response_alg} =
          $rp_metadata->{id_token_signed_response_alg}
       || 'RS256';
@@ -490,7 +557,20 @@ sub federationRegisterClient {
         return PE_ERROR;
     }
 
-    if ( my $conflict = $self->_federationRegistrationConflict($entity_id) ) {
+    # The core has just read the configuration that it will save. It refuses to
+    # save it if another one is stored in between, so this one is the same.
+    my $conf = $self->_savedConf;
+    unless ($conf) {
+        $self->logger->error(
+            "Federation registration for $id: unable to read the configuration"
+        );
+        return PE_ERROR;
+    }
+    my $rps = $self->_knownRPs($conf);
+
+    if ( my $conflict =
+        $self->_federationRegistrationConflict( $entity_id, $rps ) )
+    {
         $self->logger->error(
 "Federation registration for $id conflicts with existing RP $conflict"
         );
@@ -499,17 +579,28 @@ sub federationRegisterClient {
 
     # Only reuse an entry created by federated registration. Merge onto it so
     # admin tweaks (rule, consent, ...) survive a re-registration.
-    my $existing = $self->_federatedRP($entity_id);
+    my $existing = $self->_federatedRP( $entity_id, $rps );
     my $confKey  = $existing || $self->_federationConfKey($entity_id);
+    my $previous = ( $conf->{oidcRPMetaDataOptions} || {} )->{$confKey};
 
-    # This is the runtime view of the previous entry. A Manager change made
-    # since the last reload is not visible here; the core saves into a fresh
-    # raw configuration.
-    my $previous = $existing ? ( $self->oidc->rpOptions->{$existing} || {} ) : {};
+    # The administrator may have given another client_id
+    my $client_id = ( $previous || {} )->{oidcRPMetaDataOptionsClientID} // '';
+
+    # The core gives it in its answer as it is saved
+    if ( $self->_hasPlaceholders( [$client_id] ) ) {
+        $self->logger->error(
+                "Federation registration for $id refused: the client_id of RP "
+              . $self->_logExcerpt($confKey)
+              . ' is a placeholder, which the answer would reveal; write its '
+              . 'value instead' );
+        return PE_ERROR;
+    }
 
     my %options = (
-        %$previous,
-        oidcRPMetaDataOptionsClientID => $entity_id,
+        %{ $previous || {} },
+        oidcRPMetaDataOptionsClientID => length $client_id
+        ? $client_id
+        : $entity_id,
         oidcRPMetaDataOptionsRedirectUris =>
           join( ' ', @{ $rp_metadata->{redirect_uris} || [] } ),
         oidcRPMetaDataOptionsIDTokenSignAlg =>
@@ -517,7 +608,7 @@ sub federationRegisterClient {
         oidcRPMetaDataOptionsAccessTokenSignAlg =>
           $rp_metadata->{access_token_signed_response_alg} || 'RS256',
         oidcRPMetaDataOptionsDisplayName =>
-          $rp_metadata->{client_name} || $entity_id,
+          $self->_displayName( $rp_metadata->{client_name}, $entity_id ),
         oidcRPMetaDataOptionsFederationEntityId => $entity_id,
         oidcRPMetaDataOptionsAuthMethod => 'private_key_jwt',
         oidcRPMetaDataOptionsJwks       => to_json($entity_jwks),
@@ -535,14 +626,17 @@ sub federationRegisterClient {
     $newRp->{confKey} = $confKey;
     $newRp->{options} = \%options;
 
-    if ($existing) {
-        my $oidc = $self->oidc;
-        $newRp->{attributes} = $oidc->rpAttributes->{$existing}
-          if $oidc->rpAttributes->{$existing};
-        $newRp->{macros}     = $oidc->rpMacros->{$existing}     || {};
-        $newRp->{scopeRules} = $oidc->rpScopeRules->{$existing} || {};
-        $newRp->{extraClaims} =
-          $self->conf->{oidcRPMetaDataOptionsExtraClaims}->{$existing} || {};
+    # Take them from the saved configuration: the ones of the core at runtime
+    # are compiled, and miss when the RP is not loaded.
+    if ($previous) {
+        my %from = (
+            attributes  => 'oidcRPMetaDataExportedVars',
+            macros      => 'oidcRPMetaDataMacros',
+            scopeRules  => 'oidcRPMetaDataScopeRules',
+            extraClaims => 'oidcRPMetaDataOptionsExtraClaims',
+        );
+        $newRp->{$_} = ( $conf->{ $from{$_} } || {} )->{$confKey} || {}
+          for keys %from;
     }
 
     return PE_OK;
@@ -575,7 +669,8 @@ sub _validFederationMetadata {
     return 0
       unless exists $rp_metadata->{redirect_uris}
       && $self->_stringArray( $rp_metadata->{redirect_uris} )
-      && @{ $rp_metadata->{redirect_uris} };
+      && @{ $rp_metadata->{redirect_uris} }
+      && !grep { !$self->_isUriText($_) } @{ $rp_metadata->{redirect_uris} };
 
     for my $key (qw(response_types grant_types)) {
         return 0
@@ -585,12 +680,92 @@ sub _validFederationMetadata {
     return 1;
 }
 
+# The configuration as it is stored, and as the core reads it to register a
+# client: up to date, with the RPs that are not loaded.
+sub _savedConf {
+    my ($self) = @_;
+    my $conf =
+      eval { $self->confAcc->getConf( { raw => 1, noCache => 1 } ) };
+    return ref $conf ? $conf : undef;
+}
+
+# Every known RP, loaded or not: the core only loads a valid and active one, so
+# its runtime list alone does not tell which ones exist. The sources are kept
+# apart, since one RP may differ between them: the saved configuration is up to
+# date, the one in use may have RPs that are only in lemonldap-ng.ini.
+# @param conf saved configuration, if it can be read
+# @return ArrayRef of { confKey => options }
+sub _knownRPs {
+    my ( $self, $conf ) = @_;
+    my $saved = ( $conf || {} )->{oidcRPMetaDataOptions} || {};
+    return [
+        { map { $_ => $self->_expandedIds( $saved->{$_} ) } keys %$saved },
+        $self->conf->{oidcRPMetaDataOptions} || {},
+        $self->oidc->rpOptions               || {},
+    ];
+}
+
+# The options of a saved RP that tell whether it is the one of an entity, with
+# the values of their placeholders. "unknown" is set if this process can not
+# tell which entity it is.
+sub _expandedIds {
+    my ( $self, $opts ) = @_;
+    return {} unless ref $opts eq 'HASH';
+    my %ids;
+    for my $name (
+        qw(oidcRPMetaDataOptionsClientID oidcRPMetaDataOptionsActivation
+        oidcRPMetaDataOptionsFederationEntityId)
+      )
+    {
+        next unless exists $opts->{$name};
+        $ids{$name} = $opts->{$name};
+        next unless $self->_hasPlaceholders( [ $ids{$name} ] );
+
+        # One by one: the core may keep an unknown one as it is, or remove it
+        my $re = $self->_placeholderRe;
+        my $known = 1;
+        for my $placeholder ( $ids{$name} =~ /($re.*?%)/g ) {
+            my $value = $self->_expand($placeholder) // '';
+            $known = 0 if $value eq '' or $value eq $placeholder;
+        }
+        $ids{$name} = $known ? $self->_expand( $ids{$name} ) : 0;
+        $ids{unknown} = 1 unless $known or $name =~ /Activation/;
+    }
+    return \%ids;
+}
+
+sub _expand {
+    my ( $self, $value ) = @_;
+    my $data = { value => $value };
+    eval { $self->confAcc->replacePlaceholders($data); 1 } or return;
+    return $data->{value};
+}
+
+# RP of the configuration in use, active or not, that declares this entity ID
+sub _declaredRP {
+    my ( $self, $entity_id ) = @_;
+    my $rps = $self->conf->{oidcRPMetaDataOptions} || {};
+    for my $rp ( sort keys %$rps ) {
+        return $rp if $self->_usesEntityId( $rps->{$rp}, $entity_id );
+    }
+    return;
+}
+
+sub _usesEntityId {
+    my ( $self, $opts, $entity_id ) = @_;
+    return 0 unless ref $opts eq 'HASH';
+    return scalar grep { ( $opts->{$_} // '' ) eq $entity_id }
+      qw(oidcRPMetaDataOptionsClientID oidcRPMetaDataOptionsFederationEntityId);
+}
+
 # Only the fixed key used by federated registration identifies an entry this
 # plugin may rewrite. An admin can also set
 # oidcRPMetaDataOptionsFederationEntityId on a hand-configured RP (listEndpoint
 # uses it), so that option alone is not proof of ownership.
 sub _federatedRP {
-    my ( $self, $entity_id ) = @_;
+    my ( $self, $entity_id, $rps ) = @_;
+    $rps ||= $self->_knownRPs( $self->_savedConf );
+    my $name = 'oidcRPMetaDataOptionsFederationEntityId';
 
     # Accept both the injective key and the legacy lossy one, so entries
     # registered before the key became injective keep being recognised
@@ -598,19 +773,23 @@ sub _federatedRP {
     for my $key ( $self->_federationConfKey($entity_id),
         $self->_legacyFederationConfKey($entity_id) )
     {
-        my $opts = $self->oidc->rpOptions->{$key};
+        my @opts = grep { ref $_ eq 'HASH' } map { $_->{$key} } @$rps;
         return $key
-          if ref $opts eq 'HASH'
-          && ( $opts->{oidcRPMetaDataOptionsFederationEntityId} || '' ) eq
-          $entity_id;
+          if @opts and !grep { ( $_->{$name} // '' ) ne $entity_id } @opts;
     }
     return;
 }
 
 # Return the RP that already uses this entity ID without being a federated
-# entry for it. Registering would overwrite an admin configuration.
+# entry for it, or a federated entry that the administrator has deactivated.
+# Registering would overwrite an admin configuration.
 sub _federationRegistrationConflict {
-    my ( $self, $entity_id ) = @_;
+    my ( $self, $entity_id, $rps ) = @_;
+    unless ($rps) {
+        my $conf = $self->_savedConf
+          or return '(unknown: unable to read the configuration)';
+        $rps = $self->_knownRPs($conf);
+    }
     my $key = $self->_federationConfKey($entity_id);
 
     # The federated entry we would reuse is never a conflict with itself. It
@@ -618,20 +797,29 @@ sub _federationRegistrationConflict {
     # injective), so skip whatever _federatedRP recognises, not just the new
     # key — otherwise an existing federated RP could no longer re-register
     # (GHSA-55pg).
-    my $owned = $self->_federatedRP($entity_id) // '';
+    my $owned = $self->_federatedRP( $entity_id, $rps ) // '';
 
-    for my $rp ( keys %{ $self->oidc->rpOptions || {} } ) {
-        next if $rp eq $key or ( length $owned and $rp eq $owned );
-        my $opts   = $self->oidc->rpOptions->{$rp} || {};
-        my $client = $opts->{oidcRPMetaDataOptionsClientID} || '';
-        my $fed    = $opts->{oidcRPMetaDataOptionsFederationEntityId} || '';
-        return $rp if $client eq $entity_id || $fed eq $entity_id;
-    }
+    for my $source (@$rps) {
+        for my $rp ( sort keys %$source ) {
+            my $opts = $source->{$rp};
+            next unless ref $opts eq 'HASH';
 
-    my $opts = $self->oidc->rpOptions->{$key};
-    if ( ref $opts eq 'HASH' ) {
-        my $fed = $opts->{oidcRPMetaDataOptionsFederationEntityId} || '';
-        return $key unless $fed eq $entity_id;
+            # It may be this entity
+            return "$rp (active or not: its client_id or federation entity ID "
+              . 'has a placeholder which is unset or empty in this process; '
+              . 'define it, or correct or delete this RP)'
+              if $opts->{unknown};
+
+            if ( $rp eq $owned ) {
+
+                # Same test as in the core
+                return "$rp (deactivated)"
+                  unless $opts->{oidcRPMetaDataOptionsActivation} // 1;
+            }
+            elsif ( $rp eq $key or $self->_usesEntityId( $opts, $entity_id ) ) {
+                return $rp;
+            }
+        }
     }
 
     return;
@@ -659,35 +847,72 @@ sub _legacyFederationConfKey {
     return $key;
 }
 
+# The options hold the redirect URIs joined with spaces, and the core splits
+# them on any whitespace: one URI must stay one URI. A URI is printable ASCII
+# without space (RFC 3986).
+sub _isUriText {
+    my ( $self, $uri ) = @_;
+    return ( defined $uri and !ref $uri and $uri =~ /\A[\x21-\x7E]+\z/ )
+      ? 1
+      : 0;
+}
+
 # A federated redirect URI must be https, or http on loopback for native apps.
-# Leading ASCII whitespace is stripped first, as browsers ignore it.
 sub _validRedirectScheme {
     my ( $self, $uri ) = @_;
-    return 0 unless defined $uri and !ref $uri;
-    ( my $u = $uri ) =~ s/^[\x09\x0a\x0c\x0d\x20]+//;
-    return 1 if $u =~ m{^https://}i;
+    return 0 unless $self->_isUriText($uri);
+    return 1 if $uri =~ m{^https://}i;
     return 1
-      if $u =~ m{^http://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|\z)}i;
+      if $uri =~
+      m{^http://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|\z)}i;
     return 0;
 }
 
-sub _findRPByEntityId {
-    my ( $self, $entity_id ) = @_;
-    my $rp_options = $self->oidc->rpOptions;
-    for my $rp ( keys %$rp_options ) {
-        if (
-            (
-                   $rp_options->{$rp}->{oidcRPMetaDataOptionsFederationEntityId}
-                || ''
-            ) eq $entity_id
-            || ( $rp_options->{$rp}->{oidcRPMetaDataOptionsClientID} || '' ) eq
-            $entity_id
-          )
-        {
-            return $rp;
-        }
+# The name is chosen by the RP, and some versions of the portal insert it as
+# HTML in the consent pages. Remove markup, and what is not visible: control
+# characters or changes of direction could hide the real name.
+sub _displayName {
+    my ( $self, @names ) = @_;
+    for my $name (@names) {
+        next unless defined $name and !ref $name;
+        ( my $text = $name ) =~ s/[<>&"`\\\p{C}\p{Z}]+/ /g;
+        $text =~ s/\A +//;
+        $text = substr( $text, 0, 128 );
+        $text =~ s/ +\z//;
+        return $text if length $text;
     }
-    return;
+    return 'Federated RP';
+}
+
+# Same as hasPlaceholders of the configuration, which LLNG < 2.24 has not
+sub _hasPlaceholders {
+    my ( $self, $data ) = @_;
+    my $re = $self->_placeholderRe;
+    return to_json($data) =~ $re ? 1 : 0;
+}
+
+# Beginning of a placeholder: %SERVERENV:, or a prefix of
+# configPlaceHolderModules
+sub _placeholderRe {
+    my ($self)  = @_;
+    my $modules = eval { $self->confAcc->{configPlaceHolderModules} } // '';
+    my $names   = join '|', 'SERVERENV', $modules =~ /(\w+)\s*=\s*[\w:]+/g;
+    return qr/%(?:$names):/;
+}
+
+# Entity ID => RP, for the active RPs of the configuration that have one. An RP
+# resolved through its own trust chain is subordinate to somebody else.
+sub _subordinates {
+    my ($self) = @_;
+    my $rps    = $self->oidc->rpOptions || {};
+    my $conf   = $self->conf->{oidcRPMetaDataOptions} || {};
+    my %found;
+    for my $rp ( sort keys %$rps ) {
+        next unless $conf->{$rp};
+        my $id = $rps->{$rp}->{oidcRPMetaDataOptionsFederationEntityId};
+        $found{$id} //= $rp if defined $id and length $id;
+    }
+    return \%found;
 }
 
 # A metadata claim that must hold a list of non-empty strings.
