@@ -5,7 +5,9 @@ use Digest::SHA qw(sha256_hex);
 use Encode qw(encode_utf8);
 use JSON;
 use LWP::UserAgent;
+use MIME::Base64 qw(decode_base64url);
 use Mouse;
+use URI;
 use Lemonldap::NG::Common::OpenIDConnect::Constants
   qw(ENC_ALG_SUPPORTED ENC_SUPPORTED);
 use Lemonldap::NG::Common::Session;
@@ -104,10 +106,21 @@ sub processJarRequest {
     }
 
     if ( my $jwt = $oidc_request->{request} ) {
+
+        # Checked before the decryption, then on the decrypted object
+        return $self->_jarError( $req, $oidc_request,
+            'invalid_request_object',
+            'JAR request object is compressed or malformed' )
+          unless $self->_isPlainJwt($jwt);
+
         my $decrypted = $self->_maybeDecrypt($jwt);
         return $self->_jarError( $req, $oidc_request,
             'invalid_request_object', 'Unable to decrypt JAR request object' )
           unless defined $decrypted;
+        return $self->_jarError( $req, $oidc_request,
+            'invalid_request_object',
+            'JAR request object is compressed or malformed' )
+          unless $self->_isPlainJwt($decrypted);
         $oidc_request->{request} = $decrypted;
 
         my ( $claims, $err ) =
@@ -119,6 +132,27 @@ sub processJarRequest {
     }
 
     return PE_OK;
+}
+
+# Crypt::JWT inflates a JWS or JWE whose header has "zip", without limit before
+# 0.038. RFC 7515 has no such header for a JWS; it is optional in a JWE (RFC
+# 7516) and anyone can encrypt for the OP, so it is refused there too. Only the
+# compact serialization (3 or 5 parts) is accepted, as RFC 9101 requires. The
+# core logs parts of the header ("alg", "kid"): refuse control characters.
+sub _isPlainJwt {
+    my ( $self, $jwt ) = @_;
+    my ($part) = $jwt =~ /\A([\w-]+)(?:(?:\.[\w-]*){2}){1,2}\z/a or return 0;
+    my $header = eval { decode_json( decode_base64url($part) ) };
+    return 0 unless ref $header eq 'HASH' and !exists $header->{zip};
+
+    my @todo = ($header);
+    while (@todo) {
+        my $item = shift @todo;
+        if    ( ref $item eq 'HASH' )  { push @todo, %$item }
+        elsif ( ref $item eq 'ARRAY' ) { push @todo, @$item }
+        elsif ( ( $item // '' ) =~ /[\x00-\x1F\x7F-\x9F]/ ) { return 0 }
+    }
+    return 1;
 }
 
 # Verify signature, then validate iss / aud / exp / nbf / iat / jti claims
@@ -135,7 +169,9 @@ sub _extractAndValidateClaims {
       $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsJarSigAlg};
     if ( defined $expectedAlg and $expectedAlg ne '' ) {
         return ( undef,
-            "Request object alg '$alg' does not match expected '$expectedAlg'" )
+                "Request object alg '"
+              . $self->_logExcerpt($alg)
+              . "' does not match expected '$expectedAlg'" )
           unless defined $alg and $alg eq $expectedAlg;
     }
 
@@ -323,27 +359,61 @@ sub _installCoreFetchGuard {
     return 1;
 }
 
-# Download a request_uri, enforcing timeout / Content-Type / size.
-# Uses a dedicated UA so the shared OIDC UA is never mutated.
-sub _fetchRequestUri {
-    my ( $self, $uri ) = @_;
+# TLS options from lwpSslOpts. The environment (PERL_LWP_SSL_VERIFY_HOSTNAME,
+# HTTPS_CA_*) must not turn the verification off. LWP writes these defaults
+# into the hash it is given, which is the configuration itself for the agents
+# of the core: when they are set, a 0 may not be the administrator's.
+sub _sslOpts {
+    my ($self) = @_;
+    my $conf   = $self->{conf}->{lwpSslOpts};
+    my %opts   = ref $conf eq 'HASH' ? %$conf : ();
+    $opts{verify_hostname} = 1
+      if !defined $opts{verify_hostname}
+      or grep { exists $ENV{$_} }
+      qw(PERL_LWP_SSL_VERIFY_HOSTNAME HTTPS_CA_FILE HTTPS_CA_DIR);
+    return \%opts;
+}
 
-    my $timeout = $self->conf->{oidcJarRequestUriTimeout} || 10;
-    my $max     = $self->conf->{oidcJarRequestUriMaxSize} || 65536;
+# Text of a remote server in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
+}
+
+# Build the agent that downloads a request_uri.
+# This is a dedicated UA so the shared OIDC UA is never mutated.
+sub _requestUriAgent {
+    my ( $self, $timeout, $max ) = @_;
 
     # Never follow a redirect: only the URL checked against the RP allowlist
     # may be contacted, and a 302 is not a request object. max_size bounds
     # the raw response before it is read.
-    my $ua = LWP::UserAgent->new(
+    my %args = (
         timeout      => $timeout,
         max_redirect => 0,
         max_size     => $max,
         send_te      => 0,
+        ssl_opts     => $self->_sslOpts,
     );
+
+    # The fetch is triggered by unauthenticated callers, and the allowlist may
+    # hold wildcards or come from dynamic registration: do not let it reach
+    # loopback, private or link-local addresses.
+    my $ua;
+    if ( $self->conf->{oidcJarAllowPrivateHosts} ) {
+        $ua = LWP::UserAgent->new(%args);
+    }
+    else {
+        require Lemonldap::NG::Portal::Plugins::OIDCJar::Agent;
+        $ua = Lemonldap::NG::Portal::Plugins::OIDCJar::Agent->new(%args);
+    }
 
     # Net::HTTP decodes a gzip transfer coding itself, buffering the whole
     # body outside max_size. Refuse any transfer coding but chunked before
     # the body is read; LWP moves the header to Client-Transfer-Encoding.
+    # LWPx::ParanoidAgent ignores send_te, so this check is the only guard.
     $ua->add_handler(
         response_header => sub {
             my ($resp) = @_;
@@ -353,9 +423,27 @@ sub _fetchRequestUri {
               if length $te and $te !~ /\A(?:chunked,?)+\z/;
         }
     );
+    return $ua;
+}
+
+# Download a request_uri, enforcing scheme / destination / timeout /
+# Content-Type / size.
+sub _fetchRequestUri {
+    my ( $self, $uri ) = @_;
+
+    my $timeout = $self->conf->{oidcJarRequestUriTimeout} || 10;
+    my $max     = $self->conf->{oidcJarRequestUriMaxSize} || 65536;
+
+    # http is accepted for signed objects (OpenID Connect Core 6.2). LWP knows
+    # other schemes (file, ftp...), which are never a request_uri.
+    my $scheme = eval { URI->new($uri)->scheme } // '';
+    unless ( $scheme =~ /\Ahttps?\z/ ) {
+        $self->logger->error('JAR request_uri is not an http(s) URL');
+        return undef;
+    }
 
     my $resp = eval {
-        $ua->get(
+        $self->_requestUriAgent( $timeout, $max )->get(
             $uri,
             Accept => 'application/oauth-authz-req+jwt, application/jwt',
             'Accept-Encoding' => 'identity',
@@ -364,18 +452,21 @@ sub _fetchRequestUri {
     my $err = $@;
 
     if ( $err or !$resp ) {
-        $self->logger->error("JAR request_uri fetch error: $err");
+        $self->logger->error(
+            "JAR request_uri fetch error: " . $self->_logExcerpt($err) );
         return undef;
     }
     unless ( $resp->is_success ) {
         $self->logger->error(
-            "JAR request_uri fetch failed: " . $resp->status_line );
+            "JAR request_uri fetch failed: "
+              . $self->_logExcerpt( $resp->status_line ) );
         return undef;
     }
 
     my $ct = $resp->content_type // '';
     unless ( $ct =~ m{^application/(?:oauth-authz-req\+)?jwt\b}i ) {
-        $self->logger->error("JAR request_uri unexpected Content-Type: $ct");
+        $self->logger->error( "JAR request_uri unexpected Content-Type: "
+              . $self->_logExcerpt($ct) );
         return undef;
     }
 
@@ -384,7 +475,8 @@ sub _fetchRequestUri {
     my $ce = $resp->header('Content-Encoding') // '';
     if ( length $ce and lc($ce) ne 'identity' ) {
         $self->logger->error(
-            "JAR request_uri unexpected Content-Encoding: $ce" );
+            "JAR request_uri unexpected Content-Encoding: "
+              . $self->_logExcerpt($ce) );
         return undef;
     }
 
@@ -393,7 +485,8 @@ sub _fetchRequestUri {
     if ( my $aborted = $resp->header('Client-Aborted') ) {
         my $why = $resp->header('X-Died') // "size limit $max reached";
         $self->logger->error(
-            "JAR request_uri response aborted ($aborted): $why" );
+            "JAR request_uri response aborted: "
+              . $self->_logExcerpt("($aborted) $why") );
         return undef;
     }
 
@@ -500,7 +593,8 @@ C<decodeJWT>).
 
 =item * Performs a hardened fetch of C<request_uri>: configurable timeout,
 Content-Type check (C<application/jwt>, C<application/oauth-authz-req+jwt>),
-and response size limit.
+response size limit, and no access to loopback, private or link-local
+addresses unless C<oidcJarAllowPrivateHosts> is set.
 
 =item * Enforces
 C<oidcRPMetaDataOptionsRequireSignedRequestObject> by rejecting plain

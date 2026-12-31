@@ -36,6 +36,48 @@
   cleartext by the plugin (#283). An `auth_req_id` with non-ASCII characters
   is now reported as unknown instead of failing with a server error.
 
+### oidc-jar
+
+- **`request_uri` destination filtered**: the download goes through
+  `LWPx::ParanoidAgent` (new dependency), which refuses loopback, private,
+  link-local, shared and other special addresses, and connects to the address
+  that was checked. The new `oidcJarAllowPrivateHosts` restores
+  the previous agent. **Check [UPGRADING.md](UPGRADING.md#unreleased) before
+  deploying.**
+- Only `http` and `https` are accepted, and `lwpSslOpts` now applies.
+- Compressed request objects (`zip` header) are refused, in `request` and
+  `request_uri`, encrypted or not, as well as control characters in their
+  header.
+
+### oidc-federation
+
+- Compressed responses are refused, so that the 512 KiB limit applies to what
+  is really held in memory. Statements with a `zip` header or in JSON
+  serialization are refused too.
+- Connections go to the address that was checked, never to another one of the
+  same name.
+- Certificates and host names are verified whatever the environment says.
+- `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` and `168.63.129.16` are
+  refused too.
+- Remote content is truncated and stripped of control characters in the logs,
+  and entity identifiers must be printable ASCII.
+- The fetch agent no longer writes in `lwpOpts` and `lwpSslOpts`, which other
+  agents of the portal use.
+
+### matrix
+
+- Answers of Matrix servers are limited to 64 KiB and must not be compressed.
+  A `.well-known` that breaks these rules counts as missing.
+- Connections go to the address that was checked, never to another one of the
+  same name.
+- Certificates and host names are verified whatever the environment says.
+- `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4` and `168.63.129.16` are
+  refused too, unless listed in
+  `oidcRPMetaDataOptionsTokenXMatrixInternalHosts`.
+- Remote content is truncated and stripped of control characters in the logs.
+- A redirect to an URL without host is refused instead of failing with an
+  exception.
+
 ## v0.7.5 - 2026-12-05
 
 Touched plugins bumped to **0.7.5** in lockstep. Security release from the

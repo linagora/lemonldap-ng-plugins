@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use Test::More;
+use HTTP::Response;
 use JSON ();
 use Mouse;
 
@@ -12,16 +13,6 @@ use Mouse;
     sub error   { }
     sub warning { }
     sub debug   { }
-}
-
-{
-    package T::Response;
-    sub new {
-        my ( $class, $code, $body ) = @_;
-        return bless { code => $code, body => $body // '' }, $class;
-    }
-    sub is_success      { my $c = $_[0]->{code}; return $c >= 200 && $c < 300 }
-    sub decoded_content { $_[0]->{body} }
 }
 
 {
@@ -83,8 +74,8 @@ sub matrix {
 sub delegated {
     my ($value) = @_;
     return T::UA->new(
-        'https://example.org/.well-known/matrix/server' => T::Response->new(
-            200,
+        'https://example.org/.well-known/matrix/server' => HTTP::Response->new(
+            200, 'OK', [],
             JSON::to_json( { 'm.server' => $value } )
         ),
     );

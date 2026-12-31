@@ -382,6 +382,74 @@ subtest 'Undecryptable JWE yields invalid_request_object' => sub {
         qr,http://redirect.uri/.*error=invalid_request_object, );
 };
 
+subtest 'compressed request objects are refused before any decoding' => sub {
+    my %payload = (
+        client_id    => 'rpid',
+        redirect_uri => 'http://redirect.uri/',
+    );
+    my @jws = ( payload => {%payload}, alg => 'HS256', key => 'rpid' );
+    my @jwe = (
+        alg => 'RSA-OAEP',
+        enc => 'A128CBC-HS256',
+        key => \oidc_cert_op_public_sig(),
+    );
+    my $zipped = encode_jwt( @jws, zip => 'deflate' );
+    my %cases  = (
+        jws       => $zipped,
+        jwe       => encode_jwt(
+            @jwe,
+            payload => encode_jwt(@jws),
+            zip     => 'deflate'
+        ),
+        nested => encode_jwt( @jwe, payload => $zipped ),
+    );
+
+    my $calls = 0;
+    no warnings 'redefine';
+    my $orig = \&Crypt::JWT::_payload_unzip;
+    local *Crypt::JWT::_payload_unzip = sub { $calls++; $orig->(@_) };
+
+    my $idpId = login( $op, 'french' );
+    my $try   = sub {
+        return authorize(
+            $op, $idpId,
+            {
+                response_type => 'code',
+                client_id     => 'rpid',
+                scope         => 'openid',
+                state         => 'zip',
+                redirect_uri  => 'http://redirect.uri/',
+                @_,
+            }
+        );
+    };
+
+    # Same objects without compression
+    foreach my $jwt ( encode_jwt(@jws),
+        encode_jwt( @jwe, payload => encode_jwt(@jws) ) )
+    {
+        expectRedirection( $try->( request => $jwt ),
+            qr,http://redirect.uri/.*code=, );
+    }
+    foreach my $case ( sort keys %cases ) {
+        local %mockResponse = (
+            body         => $cases{$case},
+            content_type => 'application/jwt',
+            status       => 200,
+        );
+        foreach my $param (
+            [ request     => $cases{$case} ],
+            [ request_uri => 'http://request.uri/zip' ]
+          )
+        {
+            $calls = 0;
+            expectRedirection( $try->(@$param),
+                qr,http://redirect.uri/.*error=invalid_request_object, );
+            is( $calls, 0, "$case in $param->[0]: nothing was inflated" );
+        }
+    }
+};
+
 subtest 'JWS with alg:none is rejected' => sub {
     my $idpId = login( $op, 'french' );
     my $res   = authorize(
@@ -797,6 +865,11 @@ sub op {
                 oidcServiceAllowAuthorizationCodeFlow => 1,
                 oidcJarRequestUriMaxSize              => 65536,
                 oidcJarRequestUriTimeout              => 10,
+
+                # The mock only replaces the standard LWP agent, and
+                # request.uri does not resolve. See 35-OIDC-JAR-fetch.t for
+                # the default agent.
+                oidcJarAllowPrivateHosts => 1,
                 oidcRPMetaDataOptions                 => {
                     rp => {
                         oidcRPMetaDataOptionsDisplayName    => 'RP',

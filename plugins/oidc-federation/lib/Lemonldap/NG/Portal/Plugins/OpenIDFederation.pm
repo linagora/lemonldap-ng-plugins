@@ -61,7 +61,10 @@ sub init {
 
     # Fail at startup rather than on the first unauthenticated resolution.
     unless ( $self->conf->{oidcFederationAllowPrivateHosts} ) {
-        eval { require LWPx::ParanoidAgent; 1 } or do {
+        eval {
+            require Lemonldap::NG::Portal::Lib::OpenIDFederation::Agent;
+            1;
+        } or do {
             $self->logger->error(
                 'LWPx::ParanoidAgent is required unless '
                   . 'oidcFederationAllowPrivateHosts is set' );
@@ -251,9 +254,10 @@ sub resolveRPFromFederation {
     # Only act if client_id is an entity identifier: https, no query or
     # fragment.
     return PE_OK unless $self->isSecureUrl($client_id);
+    my $id = $self->_logExcerpt($client_id);
 
     $self->logger->debug(
-        "Attempting federation trust chain resolution for $client_id");
+        "Attempting federation trust chain resolution for $id");
 
     # Resolve the trust chain. Remote statements are untrusted input: keep a
     # last-resort barrier so a malformed one cannot turn into a 500.
@@ -261,13 +265,14 @@ sub resolveRPFromFederation {
       eval { $self->resolveTrustChain( $client_id, $self->trustAnchors ) };
     if ($@) {
         $self->logger->error(
-            "Trust chain resolution failed for $client_id: $@");
+            "Trust chain resolution failed for $id: "
+              . $self->_logExcerpt($@) );
         return PE_OK;
     }
     return PE_OK unless $chain;
 
     $self->logger->notice(
-        "Trust chain resolved for $client_id (length: " . scalar(@$chain) . ")"
+        "Trust chain resolved for $id (length: " . scalar(@$chain) . ")"
     );
 
     # Apply metadata policies to get final RP metadata
@@ -275,7 +280,7 @@ sub resolveRPFromFederation {
       eval { $self->applyMetadataPolicy( $chain, 'openid_relying_party' ) };
     if ($@) {
         $self->logger->error(
-            "Metadata policy failed for $client_id: $@");
+            "Metadata policy failed for $id: " . $self->_logExcerpt($@) );
         return PE_OK;
     }
     return PE_OK unless ref $rp_metadata eq 'HASH';
@@ -300,7 +305,8 @@ sub resolveRPFromFederation {
     for my $uri ( @{ $rp_metadata->{redirect_uris} || [] } ) {
         next if $self->_validRedirectScheme($uri);
         $self->logger->error(
-            "Federation: refusing a redirect_uri with a non-https scheme ($uri)"
+            "Federation: refusing a redirect_uri with a non-https scheme ("
+              . $self->_logExcerpt($uri) . ")"
         );
         return PE_OK;
     }
@@ -317,8 +323,11 @@ sub resolveRPFromFederation {
         my $owner = $existing->{oidcRPMetaDataOptionsFederationEntityId} || '';
         my $cid   = $existing->{oidcRPMetaDataOptionsClientID}           || '';
         if ( $owner ne $client_id and $cid ne $client_id ) {
-            $self->logger->error( "Federation: confKey $confKey already in use "
-                  . "by another entity; refusing to resolve $client_id" );
+            $self->logger->error(
+                    "Federation: confKey "
+                  . $self->_logExcerpt($confKey)
+                  . " already in use "
+                  . "by another entity; refusing to resolve $id" );
             return PE_OK;
         }
     }
@@ -398,17 +407,19 @@ sub federationRegistrationCheck {
             'Federation registration without client_id or entity_id');
         return PE_ERROR;
     }
+    my $id = $self->_logExcerpt($entity_id);
 
     my $chain =
       eval { $self->resolveTrustChain( $entity_id, $self->trustAnchors ) };
     if ($@) {
         $self->logger->error(
-            "Federation registration trust chain failed for $entity_id: $@");
+            "Federation registration trust chain failed for $id: "
+              . $self->_logExcerpt($@) );
         return PE_ERROR;
     }
     unless ($chain) {
         $self->logger->warn(
-            "Federation registration denied: no valid trust chain for $entity_id"
+            "Federation registration denied: no valid trust chain for $id"
         );
         return PE_ERROR;
     }
@@ -417,14 +428,14 @@ sub federationRegistrationCheck {
       eval { $self->applyMetadataPolicy( $chain, 'openid_relying_party' ) };
     if ( $@ or !$self->_validFederationMetadata($rp_metadata) ) {
         $self->logger->error(
-            "Federation registration metadata for $entity_id is not usable"
-              . ( $@ ? ": $@" : '' ) );
+            "Federation registration metadata for $id is not usable"
+              . ( $@ ? ": " . $self->_logExcerpt($@) : '' ) );
         return PE_ERROR;
     }
 
     if ( my $conflict = $self->_federationRegistrationConflict($entity_id) ) {
         $self->logger->error(
-"Federation registration for $entity_id conflicts with existing RP $conflict"
+"Federation registration for $id conflicts with existing RP $conflict"
         );
         return PE_ERROR;
     }
@@ -443,7 +454,7 @@ sub federationRegistrationCheck {
       && !ref $rp_metadata->{jwks_uri};
 
     $self->logger->notice(
-        "Federation registration approved for $entity_id");
+        "Federation registration approved for $id");
     $req->data->{federationChain}       = $chain;
     $req->data->{federationEntityId}    = $entity_id;
     $req->data->{federationRpMetadata}  = $rp_metadata;
@@ -464,6 +475,7 @@ sub federationRegisterClient {
     return PE_OK unless $chain;
     my $entity_id = $req->data->{federationEntityId};
     return PE_ERROR unless $entity_id;
+    my $id = $self->_logExcerpt($entity_id);
 
     my $rp_metadata = $req->data->{federationRpMetadata};
     return PE_ERROR unless $self->_validFederationMetadata($rp_metadata);
@@ -474,13 +486,13 @@ sub federationRegisterClient {
         && @{ $entity_jwks->{keys} } )
     {
         $self->logger->error(
-            "Federation registration for $entity_id has no usable jwks");
+            "Federation registration for $id has no usable jwks");
         return PE_ERROR;
     }
 
     if ( my $conflict = $self->_federationRegistrationConflict($entity_id) ) {
         $self->logger->error(
-"Federation registration for $entity_id conflicts with existing RP $conflict"
+"Federation registration for $id conflicts with existing RP $conflict"
         );
         return PE_ERROR;
     }

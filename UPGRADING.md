@@ -42,6 +42,50 @@ the subset that requires a decision.
   of the RP server in `$ip` or `$ENV{...}`. The user does not log in to the
   portal there: a rule on `$_auth`, for example, does not see the usual
   authentication module.
+- **oidc-jar** needs the Perl module `LWPx::ParanoidAgent` (Debian package
+  `liblwpx-paranoidagent-perl`). Install it before upgrading: without it,
+  every `request_uri` is refused.
+- **oidc-jar**: a `request_uri` on a loopback, private, link-local, shared
+  (`100.64.0.0/10`) or other special address is now refused. If your Relying Parties publish
+  request objects on internal hosts, set `oidcJarAllowPrivateHosts` to `1`,
+  which removes the filtering for all of them. Hosts reachable only through
+  IPv6 are not supported by the default agent either.
+- **oidc-jar**, **oidc-federation**, **matrix**: the default agents do not use
+  a proxy. `http_proxy` and `https_proxy` are ignored, so a portal that can only
+  go out through a proxy gets a timeout or a connection error: `request_uri`,
+  trust chains and Matrix tokens are then refused. With `PERL_LWP_ENV_PROXY`
+  set, they are refused at once; this is new for **oidc-jar**, which used the
+  proxy in that case. Either open a direct access, or:
+  - **oidc-jar**: set `oidcJarAllowPrivateHosts` and keep `PERL_LWP_ENV_PROXY=1`
+    in the environment of the portal;
+  - **oidc-federation**: set `oidcFederationAllowPrivateHosts`, which uses
+    `https_proxy`;
+  - **matrix**: there is no such option, a direct access is needed.
+
+  Both options remove the address filtering of the portal: refuse internal
+  destinations on the proxy.
+- **oidc-federation**, **matrix**: `192.0.0.0/24`, `198.18.0.0/15`,
+  `240.0.0.0/4` and `168.63.129.16` are now refused. For an internal Matrix
+  server there, use `oidcRPMetaDataOptionsTokenXMatrixInternalHosts`.
+- **oidc-federation**: an entity identifier with a space, a control character
+  or a non-ASCII character is refused: percent-encode them in the path, and use
+  the punycode form (`xn--...`) of the host name.
+- **oidc-jar**: request objects with a `zip` header are refused, encrypted or
+  not. A Relying Party that compresses its JWE must stop doing so.
+- **oidc-jar**: `lwpSslOpts` now applies to this download. Check that it
+  suits the hosts of your `request_uri`.
+- **oidc-federation**, **matrix**: hosts that are only reachable through IPv6
+  are now always refused by the default agent; some could be reached before.
+- **oidc-jar**, **oidc-federation**, **matrix**: `HTTPS_CA_FILE`,
+  `HTTPS_CA_DIR` and `PERL_LWP_SSL_VERIFY_HOSTNAME` in the environment of the
+  portal no longer turn the certificate or host name verification off. If you
+  relied on that, set the CA in `lwpSslOpts` (`SSL_ca_file`). A
+  `verify_hostname = 0` in `lwpSslOpts` is only honoured when none of these
+  variables is set. The default agent now also uses the default CA of the
+  system instead of `/etc/ssl/certs` only.
+- **oidc-federation**, **matrix**: remote servers must answer without
+  compression, which the portal now asks for. This only matters for a server
+  that compresses its answers unconditionally.
 
 ## v0.7.5
 

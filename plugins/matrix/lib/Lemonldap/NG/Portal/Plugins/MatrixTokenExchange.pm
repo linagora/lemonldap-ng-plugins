@@ -17,7 +17,8 @@ sub validateAudience {
 
     unless ( $target->{rp} ) {
         $self->logger->debug(
-            "Token exchange request for an unexistent RP $target->{audience}");
+            "Token exchange request for an unexistent RP "
+              . $self->_logExcerpt( $target->{audience} ) );
         return 0;
     }
 
@@ -64,7 +65,9 @@ sub validateAudience {
         /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]+)\z/i )
     {
         $self->logger->debug(
-            "Matrix server $subject_issuer is not a domain name");
+            "Matrix server "
+              . $self->_logExcerpt($subject_issuer)
+              . " is not a domain name" );
         return 0;
     }
 
@@ -81,7 +84,9 @@ sub validateAudience {
     my $listed = grep { lc($_) eq lc($subject_issuer) } @servers;
     unless ( $listed or ( $wildcard and $mailMapping ) ) {
         $self->logger->debug(
-"Token exchange for an unauthorized Matrix server ($subject_issuer => $target->{rp})"
+            "Token exchange for an unauthorized Matrix server ("
+              . $self->_logExcerpt($subject_issuer)
+              . " => $target->{rp})"
         );
         return 0;
     }
@@ -108,23 +113,20 @@ has paranoidUa => (
     lazy    => 1,
     builder => sub {
         my $self = shift;
-        require LWPx::ParanoidAgent;
+        require Lemonldap::NG::Portal::Plugins::MatrixTokenExchange::Agent;
 
-        # LWPx::ParanoidAgent has no proxy support. ssl_opts is read by
-        # LWPx::Protocol::https_paranoid, so a private CA configured through
-        # lwpSslOpts still works; lwpOpts only contributes its timeout.
+        # LWPx::ParanoidAgent has no proxy support. lwpSslOpts is used, so a
+        # private CA still works; lwpOpts only contributes its timeout.
         my $lwpOpts = $self->conf->{lwpOpts} || {};
         my %opts    = (
-            agent   => "LemonLDAP-NG/$Lemonldap::NG::Portal::Main::VERSION ",
-            timeout => $lwpOpts->{timeout} || 10,
+            agent    => "LemonLDAP-NG/$Lemonldap::NG::Portal::Main::VERSION ",
+            timeout  => $lwpOpts->{timeout} || 10,
+            ssl_opts => $self->_sslOpts,
         );
-        $opts{ssl_opts} = $self->conf->{lwpSslOpts}
-          if $self->conf->{lwpSslOpts};
-        my $ua = LWPx::ParanoidAgent->new(%opts);
-
-        # Shared address space (RFC 6598), often used inside clusters
-        $ua->blocked_hosts( qr/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./ );
-        return $ua;
+        my $ua =
+          Lemonldap::NG::Portal::Plugins::MatrixTokenExchange::Agent->new(
+            %opts);
+        return $self->_guardUa($ua);
     }
 );
 
@@ -138,7 +140,8 @@ sub _paranoidUa {
     my @entries = grep { length } split /[,;\s]+/, $allowlist // '';
     return $self->paranoidUa unless @entries;
 
-    my $ua = $self->paranoidUa->clone;
+    # clone() keeps max_size and the blocked hosts, but not the handlers
+    my $ua = $self->_guardUa( $self->paranoidUa->clone );
     $ua->whitelisted_hosts( $self->_internalWhitelist(@entries) );
     return $ua;
 }
@@ -195,25 +198,32 @@ sub getUid {
     my $serverName     = $req->param('subject_issuer');
     my $subject_issuer = $self->serverResolve( $serverName, $ua );
     unless ($subject_issuer) {
-        $self->logger->debug("Unable to resolve Matrix server $serverName");
+        $self->logger->debug(
+            "Unable to resolve Matrix server "
+              . $self->_logExcerpt($serverName) );
         return 0;
     }
 
     $self->logger->debug(
-        "Token exchange asked for a Matrix token on $subject_issuer");
+        "Token exchange asked for a Matrix token on "
+          . $self->_logExcerpt($subject_issuer) );
 
     my ( $matrixSub, $uid, $domain ) =
       $self->validateMatrixToken( $subject_issuer, $subjectToken, $ua );
 
     unless ($matrixSub) {
-        $self->logger->debug("Matrix token rejected by $subject_issuer");
+        $self->logger->debug( "Matrix token rejected by "
+              . $self->_logExcerpt($subject_issuer) );
         return 0;
     }
 
     # A server is only trusted for its own users
     unless ( lc($domain) eq lc($serverName) ) {
         $self->userLogger->error(
-            "Matrix server $serverName answered for foreign user $matrixSub");
+            'Matrix server '
+              . $self->_logExcerpt($serverName)
+              . ' answered for foreign user '
+              . $self->_logExcerpt($matrixSub) );
         return 0;
     }
 
@@ -231,7 +241,10 @@ sub getUid {
     # remains the authoritative gate.
     unless ( $uid =~ m{\A[a-z0-9._=/+-]+\z}i ) {
         $self->userLogger->error(
-            "Matrix server $serverName sent an invalid localpart: $matrixSub");
+            'Matrix server '
+              . $self->_logExcerpt($serverName)
+              . ' sent an invalid localpart: '
+              . $self->_logExcerpt($matrixSub) );
         return 0;
     }
 
@@ -244,7 +257,9 @@ sub getUid {
     my $control = $self->conf->{userControl};
     if ( defined $control and length $control and $login !~ /$control/ ) {
         $self->userLogger->error(
-            "Matrix user $login refused by userControl");
+                'Matrix user '
+              . $self->_logExcerpt($login)
+              . ' refused by userControl' );
         return 0;
     }
     return $login;
