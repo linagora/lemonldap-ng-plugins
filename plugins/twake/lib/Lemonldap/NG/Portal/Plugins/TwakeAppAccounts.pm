@@ -1,9 +1,9 @@
 package Lemonldap::NG::Portal::Plugins::TwakeAppAccounts;
 
 use strict;
-use Digest::SHA  qw(sha256);
-use List::Util   qw(shuffle);
-use MIME::Base64 qw/encode_base64/;
+use Crypt::URandom ();
+use Digest::SHA    qw(sha256);
+use MIME::Base64   qw/encode_base64/;
 use Mouse;
 use Net::LDAP::Util qw(escape_dn_value escape_filter_value);
 use String::Random;
@@ -32,7 +32,30 @@ has fieldsToMap =>
   ( is => 'rw', default => sub { [qw(cn displayName mail sn)] } );
 
 # Password entropy
-our $gen = String::Random->new;
+# Every secret and identifier is drawn from the system CSPRNG, never from
+# Perl's rand().
+
+# Uniform integer in [0, $n), for $n <= 65536 (rejection sampling)
+sub _randInt {
+    my ($n) = @_;
+    my $limit = 65536 - ( 65536 % $n );
+    while (1) {
+        my $value = unpack 'n', Crypt::URandom::urandom(2);
+        return $value % $n if $value < $limit;
+    }
+}
+
+# Fisher-Yates shuffle
+sub _shuffle {
+    my @list = @_;
+    for ( my $i = $#list ; $i > 0 ; $i-- ) {
+        my $j = _randInt( $i + 1 );
+        @list[ $i, $j ] = @list[ $j, $i ];
+    }
+    return @list;
+}
+
+our $gen = String::Random->new( rand_gen => \&_randInt );
 $gen->set_pattern(
     A => [
         'A' .. 'H',
@@ -214,10 +237,10 @@ sub addAccount {
     }
 
     # 4 blocks of 4 random chars, separated by "-"
-    my $newPwd = join '-', shuffle map {
-        join '', shuffle split //,
+    my $newPwd = join '-', _shuffle map {
+        join '', _shuffle split //,
           $gen->randpattern(
-            ( $_ < 2 or ( $_ == 3 && int( rand(2) ) ) > 0 ) ? 'AASA' : 'AAAA' )
+            ( $_ < 2 or ( $_ == 3 && _randInt(2) ) > 0 ) ? 'AASA' : 'AAAA' )
     } ( 1 .. 4 );
 
     my $ldapPwd = $self->ldapPwd($newPwd);
@@ -273,12 +296,8 @@ sub addAccount {
 
 sub ldapPwd {
     my ( $self, $pwd ) = @_;
-    my $salt  = '';
-    my @chars = ( 'a' .. 'z', 'A' .. 'Z', '0' .. '9', '.', '/' );
-    for ( 1 .. 4 ) {
-        $salt .= $chars[ rand @chars ];
-    }
-    my $sha = Digest::SHA->new('sha1');
+    my $salt = Crypt::URandom::urandom(8);
+    my $sha  = Digest::SHA->new('sha1');
     $sha->add( $pwd . $salt );
     my $digest = $sha->digest;
     return "{SSHA}" . encode_base64( $digest . $salt, '' );

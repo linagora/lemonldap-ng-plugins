@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### twake
+
+- **Application accounts use the system CSPRNG**: passwords, account suffixes
+  and `{SSHA}` salts (now 8 bytes) are drawn from `Crypt::URandom`, a new
+  dependency, instead of Perl's `rand()`. The password format is unchanged.
+  **Passwords issued by earlier versions should be renewed**, see
+  [UPGRADING.md](UPGRADING.md#unreleased).
+
 ### oidc-refresh-rule (new)
 
 - **Access rule checked at refresh**: with `oidcRPMetaDataOptionsRefreshRule`,

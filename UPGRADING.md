@@ -9,6 +9,18 @@ the subset that requires a decision.
 
 ## Unreleased
 
+- **twake**: `Crypt::URandom` is now required (Debian:
+  `libcrypt-urandom-perl`). Install it before upgrading: without it, the
+  plugin does not load and **the whole portal fails to start**.
+- **twake**: application passwords issued by earlier versions were not drawn
+  from a cryptographically secure generator and should be renewed: delete the
+  accounts and create new ones. This includes the accounts created through the
+  admin token API: they are hidden from the user's page, so delete and recreate
+  them through that API. Deleting an account also removes its password from
+  the user's aggregate entry (`uid=<mail>` under `twakeAppLdapBranch`); a
+  failure of that step is only logged (`LDAP Delete error (Outlook)`), so check
+  the logs. Accounts created under a former mail address of a user are not
+  listed any more: check the entries of that address in the directory.
 - **oidc-ciba**: the authentication level required by the RP
   (`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) is now enforced.
   With the external authentication channel, set `oidcServiceCibaAuthnLevel` to
