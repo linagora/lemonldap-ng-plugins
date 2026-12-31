@@ -226,6 +226,11 @@ subtest 'PACC strict mode refuses metadata a native client does not need' =>
         { logo_uri                => ['https://client.example.org/logo.png'] },
         { client_name             => 'Evil"><b>pwn</b>' },
         { client_name             => "bad\x00name" },
+        { client_name             => '&lt;b&gt;pwn&lt;/b&gt;' },
+        { client_name             => '&#60;b&#62;pwn' },
+        { client_name             => '&#x3c;b&#x3e;pwn' },
+        { client_name             => '&ltb&gtpwn' },
+        { client_name             => '&amp;lt;b&amp;gt;pwn' },
       )
     {
         my $res = register_native( $reg_op, { %native, %$extra } );
@@ -234,6 +239,7 @@ subtest 'PACC strict mode refuses metadata a native client does not need' =>
     for my $extra (
         { logo_uri     => 'https://client.example.org/logo.png' },
         { client_name  => 'My Native App' },
+        { client_name  => 'Client, Mail (v2.0); #1' },
         { request_uris => [] },
         { jwks_uri     => undef },
       )
