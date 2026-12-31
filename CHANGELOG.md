@@ -13,6 +13,29 @@
 - The browser detection of `/reports/apps` and `/reports/browsers` takes less
   time on unusual User-Agents. The reports are unchanged.
 
+### krb-provisioning
+
+- **Principal always read from the user entry**: `krbPrincipalAttribute` now
+  defaults to `uid`, and the typed login is never used, neither at login nor
+  after a password change. Without the attribute, the user is not provisioned
+  and a warning is logged. **Check [UPGRADING.md](UPGRADING.md#unreleased)
+  before deploying.**
+- **Backends allowed to provision**: with Choice or Combination, only the
+  backends listed in the new `krbProvisioningBackends` provision. Nothing is
+  provisioned while the list is empty.
+- **Provisioning after a password change** now requires a single backend. With
+  Choice or Combination, the key follows at the next password login. The same
+  goes for a change that the directory forces at login.
+  In the password tab, the principal is the one recorded at login in the session:
+  nothing is provisioned from a session already open before the update, from the
+  session of another user (Impersonation, ContextSwitching), or if a refresh has
+  moved the session to another entry.
+- **Attributes with several values are refused**, and only the exported variable
+  is read, no longer the LDAP attribute of the same name.
+- **Password verified in the same request**: the plugin only provisions after a
+  successful authentication by a module based on the login form. `Proxy` is
+  excluded when `proxyAuthServiceImpersonation` is set.
+
 ### oidc-ciba
 
 - **Required authentication level enforced**: the level set on the RP

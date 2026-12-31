@@ -24,6 +24,42 @@ the subset that requires a decision.
   approval) or `oidcServiceCibaAuthnLevel` (external channel) is below it.
   While that parameter is unset (`0`), every mapped value is refused on the
   external channel.
+- **krb-provisioning**: with Choice or Combination, set
+  `krbProvisioningBackends` to the backends that own the Kerberos principals
+  (keys of the choices, or names of the Combination modules). While it is
+  empty, **provisioning stops** and an error is logged at startup.
+- **krb-provisioning**: with Choice or Combination, a password changed on the
+  portal reaches Kerberos **only at the next password login**. Tell the users
+  who only sign in by Kerberos SSO to sign in once with their new password:
+  until then, `kinit` only accepts the old one. Nothing changes with a single
+  backend, except that a change forced at login is taken into account when the
+  user signs in just after.
+- **krb-provisioning**: a custom authentication module must extend
+  `Auth::_WebForm` to provision. The `Remote` module no longer does.
+- **krb-provisioning**: an empty `krbPrincipalAttribute` now means `uid`, no
+  longer the login. It is the name of a session variable, with the same case,
+  which must be in `exportedVars` or `ldapExportedVars` (`dbiExportedVars` for
+  DBI): the LDAP attribute of the same name is no longer read. With
+  Active Directory, which usually has no `uid`, export `sAMAccountName` and set
+  the parameter to it. Users without the attribute are no longer provisioned: look
+  for `KrbProvisioning: attribute` in the warnings.
+- **krb-provisioning**: users whose `krbPrincipalAttribute` has **several
+  values** are no longer provisioned, nor those whose value contains
+  `multiValuesSeparator`. Give them a single-valued attribute.
+- **krb-provisioning**: check that users **cannot write** this attribute (`uid`
+  by default) in their own directory entry: it designates the principal whose
+  key is set.
+- **krb-provisioning**: sessions already open hold no principal name. A password
+  changed there on the portal reaches Kerberos **only at the next password
+  login**. Users who sign in by Kerberos SSO only have to open a new session
+  before they change their password.
+- **krb-provisioning**: a password changed in the session of another user
+  (Impersonation, ContextSwitching) is no longer provisioned, nor in a session
+  opened by StayConnected or AutoSignin, until the next password login. With the `Proxy`
+  module, **provisioning stops** if `proxyAuthServiceImpersonation` is set.
+- **krb-provisioning**: with Combination, a scheme that authenticates by LDAP
+  and reads the user data elsewhere does not provision after the failure of
+  another scheme, as in `[M and S, M] or [M, S]`.
 - **oidc-ciba**: `issuerDBOpenIDConnectRule` now applies to CIBA. If it is
   restrictive, users it refuses no longer get tokens. With the external
   channel it sees the channel level as `$authenticationLevel`, and the request

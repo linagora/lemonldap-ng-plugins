@@ -65,12 +65,13 @@ count(1);
 # FakeReq mirrors what provision() reads from a real request.
 {
     no warnings 'redefine', 'once';
-    *FakeReq::data = sub { $_[0]->{_data} };
+    *FakeReq::data       = sub { $_[0]->{data} };
+    *FakeReq::authResult = sub { PE_OK };
 }
 my $req = bless {
     user        => 'dwho',
     sessionInfo => {},
-    _data       => { password => 'T0pS3cr3tValue' },
+    data        => { password => 'T0pS3cr3tValue' },
   },
   'FakeReq';
 
