@@ -17,15 +17,18 @@ package Lemonldap::NG::Portal::Plugins::OIDCGrantManagement;
 # session id, so client-presented grant_ids resolve straight to a session
 # lookup with no search-by-attribute.
 #
-# Token cascade revocation on DELETE is BEST-EFFORT in this v1: only the
-# grant session is removed. Already-issued access tokens stay valid until
-# their TTL expires. Operators wanting hard revocation can shorten the AT
-# TTL or pair the plugin with a custom userinfo/introspection hook that
-# re-checks the grant.
+# DELETE only removes the grant session. Codes and tokens keep the grant_id
+# they were issued under, and restoreOnTokenEndpoint refuses to turn any of
+# them into another token once that grant is gone. Introspection reports the
+# access tokens of a revoked grant as inactive. The handler, /userinfo and the
+# resource servers that verify JWTs locally still accept them until they
+# expire.
 
 use strict;
 use Mouse;
 use JSON;
+use Lemonldap::NG::Common::JWT qw(getAccessTokenSessionId getJWTPayload);
+use Lemonldap::NG::Common::Session;
 use Lemonldap::NG::Portal::Main::Constants qw(
   PE_OK
   PE_ERROR
@@ -39,14 +42,20 @@ extends 'Lemonldap::NG::Portal::Lib::OIDCPlugin';
 use constant SESSION_KIND     => 'OIDCGrant';
 use constant DATA_KEY         => '_grant_ctx';
 use constant SUPPORTED_ACTIONS => [qw(create update replace)];
+use constant TOKEN_EXCHANGE_GRANT =>
+  'urn:ietf:params:oauth:grant-type:token-exchange';
 
 use constant hook => {
     oidcGotRequest                    => 'parseGrantManagementParam',
     oidcGenerateCode                  => 'materializeGrantAndStoreOnCode',
     oidcGotTokenRequest               => 'restoreOnTokenEndpoint',
     oidcGenerateRefreshToken          => 'storeOnRefresh',
+    oidcGotOnlineRefresh              => 'bindRefreshSession',
+    oidcGotOfflineRefresh             => 'bindRefreshSession',
     oidcGenerateTokenResponse         => 'echoGrantId',
+    oidcGenerateAccessTokenSession    => 'addGrantIdToAccessTokenSession',
     oidcGenerateAccessToken           => 'addGrantIdToAccessToken',
+    oidcGenerateIDToken               => 'addGrantIdToIdToken',
     oidcGenerateIntrospectionResponse => 'addGrantIdToIntrospection',
     oidcGenerateMetadata              => 'advertiseEndpoint',
 };
@@ -178,7 +187,9 @@ sub parseGrantManagementParam {
     unless ( grep { $_ eq $action } @{ &SUPPORTED_ACTIONS } ) {
         $self->logger->error(
             "OIDCGrantManagement: unsupported grant_management_action "
-              . "`$action` (only "
+              . "`"
+              . _forLog($action)
+              . "` (only "
               . join( '/', @{ &SUPPORTED_ACTIONS } )
               . " are supported)" );
         return PE_ERROR;
@@ -197,7 +208,9 @@ sub parseGrantManagementParam {
         $self->logger->error(
             "OIDCGrantManagement: grant_management_action is only supported on "
               . "the authorization code flow (got response_type "
-              . "`$response_type` for RP $rp)" );
+              . "`"
+              . _forLog($response_type)
+              . "` for RP $rp)" );
         return PE_ERROR;
     }
 
@@ -210,7 +223,9 @@ sub parseGrantManagementParam {
         my $grant = $self->_loadGrant($grant_id);
         unless ($grant) {
             $self->logger->error(
-                "OIDCGrantManagement: grant `$grant_id` not found");
+                "OIDCGrantManagement: grant `"
+                  . _forLog($grant_id)
+                  . "` not found" );
             return PE_ERROR;
         }
         if ( $grant->data->{client_id} ne
@@ -254,7 +269,9 @@ sub materializeGrantAndStoreOnCode {
     {
         $self->logger->error(
             "OIDCGrantManagement: cannot materialize a grant outside the "
-              . "authorization code flow (response_type `$response_type`)" );
+              . "authorization code flow (response_type `"
+              . _forLog($response_type)
+              . "`)" );
         return PE_ERROR;
     }
 
@@ -300,13 +317,14 @@ sub materializeGrantAndStoreOnCode {
         my $session = $self->oidc->getOpenIDConnectSession(
             undef,
             &SESSION_KIND,
-            ttl  => $ttl,
-            info => {
+            noCache => 1,
+            ttl     => $ttl,
+            info    => {
                 rp                    => $rp,
                 client_id             => $client_id,
                 sub                   => $sub,
                 scope                 => $scope,
-                authorization_details => $rar,
+                authorization_details => _rarToSession($rar),
                 created_at            => time,
                 last_used_at          => time,
             }
@@ -342,7 +360,7 @@ sub materializeGrantAndStoreOnCode {
         # follows the same semantics as `scope`:
         #   - update  => union of existing + new entries (deduped by `type`)
         #   - replace => entries from the current request only
-        my $existing_rar = $grant->data->{authorization_details};
+        my $existing_rar = _rarFromSession( $grant->data );
         my $new_rar;
         if ( $action eq 'update' ) {
             $merged_scope{$_} = 1 for split /\s+/, $scope;
@@ -353,14 +371,12 @@ sub materializeGrantAndStoreOnCode {
             $new_rar = $rar;
         }
 
+        # An undef value removes the key: a `replace` without
+        # authorization_details must not keep the old ones.
         $grant->update( {
-                scope => join( ' ', sort keys %merged_scope ),
-                (
-                    defined $new_rar
-                    ? ( authorization_details => $new_rar )
-                    : ()
-                ),
-                last_used_at => time,
+                scope                 => join( ' ', sort keys %merged_scope ),
+                authorization_details => _rarToSession($new_rar),
+                last_used_at          => time,
         } );
     }
 
@@ -374,60 +390,156 @@ sub materializeGrantAndStoreOnCode {
 # Hooks on /oauth2/token
 
 # Hook: oidcGotTokenRequest
-# Restore grant context from code or refresh session into $req->data so the
-# response-building hooks below can act on it.
+# Single gate for everything that turns a code or a token into another token:
+# code, refresh token and token exchange (internal, Native SSO, ID-JAG...),
+# which all go through this hook first. Refuse what was issued under a grant
+# that no longer exists, else restore the grant context into $req->data so
+# that the hooks below attach it to the new tokens.
 sub restoreOnTokenEndpoint {
     my ( $self, $req, $rp, $grant_type ) = @_;
 
     if ( $grant_type eq 'authorization_code' ) {
         my $code = $req->param('code') or return PE_OK;
         my $cs = $self->oidc->getAuthorizationCode($code) or return PE_OK;
-        if ( my $ctx = $cs->data->{ &DATA_KEY } ) {
-
-            # Anything stored on a code session was materialized by
-            # materializeGrantAndStoreOnCode. The flag is absent from grants
-            # created before it existed: set it so their grant_id keeps
-            # flowing after an upgrade.
-            $ctx->{materialized} = 1;
-            $req->data->{ &DATA_KEY } = $ctx;
-        }
+        return $self->_restoreFromSession( $req, $cs );
     }
     elsif ( $grant_type eq 'refresh_token' ) {
         my $rt = $req->param('refresh_token') or return PE_OK;
         my $rs = $self->oidc->getRefreshToken($rt) or return PE_OK;
-        if ( my $ctx = $rs->data->{ &DATA_KEY } ) {
+        return $self->_restoreFromSession( $req, $rs );
+    }
+    elsif ( $grant_type eq &TOKEN_EXCHANGE_GRANT ) {
+        my $refused = $self->_refuseRepeated( $req, $rp, $grant_type );
+        return $refused if $refused;
 
-            # If the grant this refresh token was issued under has been revoked
-            # (DELETE /grants/{id}) or otherwise no longer exists, the token
-            # must stop working: FAPI Grant Management requires revoking a
-            # grant to revoke the refresh tokens issued for it (GHSA-4q83).
-            # Refuse the request and drop the now-orphaned refresh session so a
-            # rotated token cannot continue the chain. Tokens issued before the
-            # grant context existed carry no grant_id: they have no grant to
-            # revoke and stay valid.
-            if ( $ctx->{grant_id} && !$self->_loadGrant( $ctx->{grant_id} ) ) {
-                $self->logger->warn(
-                        "OIDCGrantManagement: refusing refresh_token bound to "
-                      . "revoked grant `$ctx->{grant_id}`" );
-                eval { $rs->remove };
-                $self->logger->warn(
-                        "OIDCGrantManagement: could not remove the orphaned "
-                      . "refresh session: $@" )
-                  if $@;
-
-                # A refresh token whose grant was revoked must behave like an
-                # unknown refresh token, i.e. invalid_grant (RFC 6749 §5.2),
-                # not a generic error, since clients key their re-auth logic
-                # on the error code.
-                $req->response(
-                    $self->oidc->sendOIDCError( $req, 'invalid_grant', 400 ) );
-                return PE_SENDRESPONSE;
+        # actor_token is the device_secret of Native SSO. The declared token
+        # types are not trusted here: the plugin that handles the exchange
+        # checks them.
+        for my $param (qw(subject_token actor_token)) {
+            my $token = $req->param($param) or next;
+            my $res;
+            if ( my $session = $self->_tokenSession($token) ) {
+                $res = $self->_restoreFromSession( $req, $session );
             }
-            $ctx->{materialized} = 1;
-            $req->data->{ &DATA_KEY } = $ctx;
+            else {
+
+                # An ID token has no session. Its claim is not verified yet:
+                # it may only cause a refusal, never give a grant. The grants
+                # of another issuer are not ours.
+                my $jwt    = $self->oidc->decryptJwt($token);
+                my $claims = $jwt ? getJWTPayload($jwt) : undef;
+                $res = $self->_checkGrant( $req, $claims )
+                  if ref $claims eq 'HASH'
+                  and ( $claims->{iss} // '' ) eq $self->oidc->get_issuer($req);
+            }
+            return $res if $res;
         }
     }
     return PE_OK;
+}
+
+# RFC 6749 section 3.2: parameters must not be repeated, except "resource" and
+# "audience" (RFC 8707, RFC 8693)
+sub _refuseRepeated {
+    my ( $self, $req, $rp, $grant_type ) = @_;
+    return PE_OK unless $grant_type eq &TOKEN_EXCHANGE_GRANT;
+    my %seen;
+    return PE_OK
+      unless grep { !/^(?:resource|audience)$/ and $seen{$_}++ }
+      $req->parameters->keys;
+
+    $self->userLogger->error(
+        "Token exchange with repeated parameters refused for RP $rp");
+    $req->response(
+        $self->oidc->sendOIDCError( $req, 'invalid_request', 400 ) );
+    return PE_SENDRESPONSE;
+}
+
+# Refuse the request when the grant of this code or token session is gone,
+# else make its context available to the hooks that build the new tokens.
+sub _restoreFromSession {
+    my ( $self, $req, $session ) = @_;
+    my $data     = $self->_withGrant( $session->data );
+    my $grant_id = _grantIdOf($data) or return PE_OK;
+
+    # The token is refused but not removed: the grant may only be unreadable
+    # for now. It stays refused if the grant is gone.
+    my $res = $self->_checkGrant( $req, $data );
+    return $res if $res;
+
+    # What is stored on a session was materialized by
+    # materializeGrantAndStoreOnCode. The flag is absent from grants created
+    # before it existed: set it so their grant_id keeps flowing after an
+    # upgrade.
+    $req->data->{ &DATA_KEY } ||= {
+        %{ $data->{ &DATA_KEY } || {} },
+        grant_id     => $grant_id,
+        materialized => 1,
+    };
+    return PE_OK;
+}
+
+# Data that names the grant of a token session. An access token of an offline
+# session may only be linked to its grant by the refresh token.
+sub _withGrant {
+    my ( $self, $data ) = @_;
+    if ( !_grantIdOf($data) and my $rt = $data->{offline_session_id} ) {
+        my $rs = $self->_tokenSession($rt);
+        return $rs->data if $rs;
+    }
+    return $data;
+}
+
+# A token whose grant was revoked must behave like an unknown one, i.e.
+# invalid_grant (RFC 6749 section 5.2), not a generic error, since clients key
+# their re-auth logic on the error code (GHSA-4q83).
+sub _checkGrant {
+    my ( $self, $req, $data ) = @_;
+    return PE_OK unless $self->isRevoked($data);
+    $self->logger->warn( "OIDCGrantManagement: refusing a token bound to "
+          . "revoked grant `"
+          . _forLog( _grantIdOf($data) )
+          . "`" );
+    $req->response( $self->oidc->sendOIDCError( $req, 'invalid_grant', 400 ) );
+    return PE_SENDRESPONSE;
+}
+
+# True if this token data (session or JWT claims) names a grant that was
+# revoked (DELETE) or no longer exists. Data that names no grant has none to
+# revoke. Also called by oidc-id-jag.
+sub isRevoked {
+    my ( $self, $data ) = @_;
+    my $grant_id = _grantIdOf($data) or return 0;
+    return $self->_loadGrant($grant_id) ? 0 : 1;
+}
+
+# Codes and refresh tokens hold the grant context, access tokens and JWTs only
+# the grant_id.
+sub _grantIdOf {
+    my ($data) = @_;
+    my $ctx = $data->{ &DATA_KEY };
+    my $id  = ref($ctx) eq 'HASH' ? $ctx->{grant_id} : $data->{grant_id};
+    return ref $id ? undef : $id;
+}
+
+# Session of any token of this server, whatever its type. Not through the
+# getters of the core: they log the identifiers they do not find, and the
+# token may come from another server (Matrix token exchange).
+sub _tokenSession {
+    my ( $self, $token ) = @_;
+    my $id = getAccessTokenSessionId($token);
+
+    # Client input: the core dies when hashing wide characters
+    return undef if !$id or ref $id or $id =~ /[^\x21-\x7e]/;
+
+    my $session = Lemonldap::NG::Common::Session->new( {
+            $self->oidc->_storeOpts,
+            hashStore => $self->conf->{hashedSessionStore},
+            id        => $id,
+            kind      => $self->oidc->sessionKind,
+        }
+    );
+    return $session->error ? undef : $session;
 }
 
 # Hook: oidcGenerateRefreshToken
@@ -439,10 +551,36 @@ sub storeOnRefresh {
     return PE_OK;
 }
 
+# Hooks: oidcGotOnlineRefresh, oidcGotOfflineRefresh
+# Before 2.24, the token exchange of the core creates its refresh token without
+# calling oidcGenerateRefreshToken, then uses it as a refresh grant: attach the
+# grant here, before any token is issued from it.
+sub bindRefreshSession {
+    my ( $self, $req, $rp, $refresh_info ) = @_;
+    my $ctx = $req->data->{ &DATA_KEY } or return PE_OK;
+    return PE_OK
+      if ( _grantIdOf($refresh_info) // '' ) eq ( $ctx->{grant_id} // '' );
+
+    unless (
+        $self->_updateToken(
+            $refresh_info->{_session_id},
+            { DATA_KEY() => $ctx }
+        )
+      )
+    {
+        $self->logger->error( "OIDCGrantManagement: could not attach grant "
+              . "`$ctx->{grant_id}` to a refresh token" );
+        return PE_ERROR;
+    }
+    $refresh_info->{ &DATA_KEY } = $ctx;
+    return PE_OK;
+}
+
 # Hook: oidcGenerateTokenResponse
 # The grant has already been materialized at /authorize time
-# (materializeGrantAndStoreOnCode). All this hook does is echo grant_id
-# back to the client in the JSON token response.
+# (materializeGrantAndStoreOnCode): echo grant_id back to the client in the
+# JSON token response, and attach the grant to the tokens that have no hook of
+# their own.
 sub echoGrantId {
     my ( $self, $req, $rp, $tokensResponse, $oidcSession, $userSession,
         $grant_type )
@@ -451,6 +589,40 @@ sub echoGrantId {
       or return PE_OK;
     my $grant_id = $ctx->{grant_id} or return PE_OK;
     $tokensResponse->{grant_id} = $grant_id;
+
+    # Before 2.24, the core has no hook on opaque access tokens
+    $self->_updateToken( $tokensResponse->{access_token},
+        { grant_id => $grant_id } )
+      unless $req->data->{_grant_at_tagged};
+
+    # Native SSO copies its device_secret session into the refresh tokens it
+    # issues: the grant follows
+    $self->_updateToken( $tokensResponse->{device_secret},
+        { DATA_KEY() => $ctx } )
+      if $tokensResponse->{device_secret};
+    return PE_OK;
+}
+
+# Hook: oidcGenerateAccessTokenSession (LLNG >= 2.24)
+# Record the grant on the access token session, opaque tokens included.
+sub addGrantIdToAccessTokenSession {
+    my ( $self, $req, $at_info, $rp ) = @_;
+    my $ctx = $req->data->{ &DATA_KEY } or return PE_OK;
+    if ( $ctx->{grant_id} and $ctx->{materialized} ) {
+        $at_info->{grant_id} = $ctx->{grant_id};
+        $req->data->{_grant_at_tagged} = 1;
+    }
+    return PE_OK;
+}
+
+# Hook: oidcGenerateIDToken
+# An ID token has no session and may be exchanged too (ID-JAG): only a claim
+# can tell which grant it belongs to.
+sub addGrantIdToIdToken {
+    my ( $self, $req, $payload, $rp ) = @_;
+    my $ctx = $req->data->{ &DATA_KEY } or return PE_OK;
+    $payload->{grant_id} = $ctx->{grant_id}
+      if $ctx->{grant_id} and $ctx->{materialized};
     return PE_OK;
 }
 
@@ -470,16 +642,17 @@ sub addGrantIdToAccessToken {
     # of the core still issues the ID token when the access token fails.
     unless ( $ctx->{materialized} ) {
         $self->logger->error(
-            "OIDCGrantManagement: not adding grant `$grant_id` to the access "
+            "OIDCGrantManagement: not adding grant `"
+              . _forLog($grant_id)
+              . "` to the access "
               . "token: the grant was not materialized for this request" );
         return PE_OK;
     }
 
     $payload->{grant_id} = $grant_id;
     if ( my $jti = $payload->{jti} ) {
-        my $update =
-          $self->oidc->can('updateState') || $self->oidc->can('updateToken');
-        $self->oidc->$update( $jti, { grant_id => $grant_id } );
+        $self->_updateToken( $jti, { grant_id => $grant_id } );
+        $req->data->{_grant_at_tagged} = 1;
     }
     return PE_OK;
 }
@@ -487,7 +660,14 @@ sub addGrantIdToAccessToken {
 # Hook: oidcGenerateIntrospectionResponse
 sub addGrantIdToIntrospection {
     my ( $self, $req, $response, $rp, $token_data ) = @_;
-    if ( my $grant_id = $token_data->{grant_id} ) {
+    my $data = $self->_withGrant($token_data);
+    if ( $self->isRevoked($data) ) {
+        %$response = ( active => JSON::false );
+
+        # Not an error: stops the hooks that would complete the response
+        return PE_SENDRESPONSE;
+    }
+    if ( my $grant_id = _grantIdOf($data) ) {
         $response->{grant_id} = $grant_id;
     }
     return PE_OK;
@@ -591,13 +771,14 @@ sub handleGrantEndpoint {
 
 sub _grantGet {
     my ( $self, $req, $grant ) = @_;
-    my $body = {
+    my $details = _rarFromSession( $grant->data );
+    my $body    = {
         scopes => [
             map { { scope => $_ } } split /\s+/, $grant->data->{scope} || ''
         ],
         (
-            $grant->data->{authorization_details}
-            ? ( authorization_details => $grant->data->{authorization_details} )
+            $details
+            ? ( authorization_details => $details )
             : ()
         ),
     };
@@ -626,10 +807,48 @@ sub _grantDelete {
 # ---------------------------------------------------------------------------
 # Helpers
 
+# Never read from the local cache: another node may have revoked the grant.
 sub _loadGrant {
     my ( $self, $grant_id ) = @_;
-    return undef unless $grant_id;
-    return $self->oidc->getOpenIDConnectSession( $grant_id, &SESSION_KIND );
+
+    # May come from a JWT claim: the core dies when hashing wide characters
+    return undef if !$grant_id or $grant_id =~ /[^\x21-\x7e]/;
+    return $self->oidc->getOpenIDConnectSession( $grant_id, &SESSION_KIND,
+        noCache => 1 );
+}
+
+# A value received from outside must not be able to start a new log line
+sub _forLog {
+    my $value = substr( $_[0] // '', 0, 128 );
+    $value =~ s/[^\x20-\x7e]/?/g;
+    return $value;
+}
+
+# updateToken() was renamed in LLNG 3.0
+sub _updateToken {
+    my ( $self, $id, $infos ) = @_;
+    return undef unless $id;
+    my $update =
+      $self->oidc->can('updateState') || $self->oidc->can('updateToken');
+    return $self->oidc->$update( $id, $infos );
+}
+
+# Same form as in oidc-rar: a list, or ASCII JSON when it holds non-ASCII
+# characters, which some session backends (File) do not give back as they were
+sub _rarToSession {
+    my ($details) = @_;
+    return $details
+      unless $details
+      and JSON->new->encode($details) =~ /[^\x00-\x7f]/;
+    return JSON->new->ascii->canonical->encode($details);
+}
+
+sub _rarFromSession {
+    my ($data) = @_;
+    my $details = $data->{authorization_details};
+    $details = eval { JSON->new->decode($details) }
+      if $details and !ref $details;
+    return $details;
 }
 
 # Union of two `authorization_details` arrays, deduped by structural

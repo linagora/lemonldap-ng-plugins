@@ -104,7 +104,7 @@ exchange request:
 | `subject_token`        | an `id_token`, a `refresh_token` or an `access_token` issued to this client                  |
 | `subject_token_type`   | `urn:ietf:params:oauth:token-type:id_token`, `…:refresh_token` or `…:access_token` (default) |
 | `scope`                | _(optional)_ requested scopes, narrowed down by the policy of the resource relying party     |
-| `resource`             | _(optional)_ copied verbatim into the assertion                                              |
+| `resource`             | _(optional)_ copied verbatim into the assertion, see [Limitations](#limitations)             |
 
 ```bash
 curl -X POST \
@@ -276,6 +276,11 @@ token session, so `oidc-rar` surfaces them on introspection.
 `urn:ietf:params:oauth:grant-type:jwt-bearer` is advertised in
 `grant_types_supported` as soon as one provider is trusted.
 
+## Revoked grants
+
+With [`oidc-grant-management`](../oidc-grant-management), a subject token whose
+grant was revoked is refused with `invalid_grant`.
+
 ## Error responses
 
 All errors are returned as RFC 6749 JSON error objects with HTTP 400:
@@ -283,7 +288,8 @@ All errors are returned as RFC 6749 JSON error objects with HTTP 400:
 | Error                 | Cause                                                                             |
 | --------------------- | --------------------------------------------------------------------------------- |
 | `unauthorized_client` | The client has no ID-JAG grant, or is a public client                             |
-| `invalid_request`     | `audience` is missing                                                             |
+| `invalid_request`     | `audience` is missing, or a parameter is repeated                                 |
+| `invalid_scope`       | None of the requested scopes can be granted                                       |
 | `invalid_target`      | No relying party declares that `audience`                                         |
 | `access_denied`       | The client is not in the target's `TokenXAuthorizedRP`, or its access rule failed |
 | `invalid_grant`       | `subject_token` is missing, invalid, or was not issued to this client             |
@@ -331,10 +337,15 @@ data. Returning anything but `PE_OK` aborts the exchange with `server_error`.
   and access tokens as `subject_token` are unaffected.
 - On the consuming side, the subject must exist in the local user backends;
   there is no just-in-time provisioning.
-- Single-use enforcement is a read-then-write against the session store, not
-  an atomic insert: two strictly simultaneous presentations of the same
-  assertion can both succeed. Both then yield equivalent tokens for the same
-  user and scope.
+- **`resource` is not applied when an assertion is consumed.** The access token
+  is not restricted to it: its audience and scope only come from the
+  configuration of the client and from the assertion's `scope`. A `notice` is
+  logged when an assertion carries one. The APIs that need the restriction must
+  not rely on it.
+- Single use holds for simultaneous presentations with the `File`,
+  `Apache::Session::Browseable::Redis`, SQL (`id` must be the primary key) and
+  LDAP session backends. The other ones, such as REST or SOAP, may accept an
+  assertion presented several times at once.
 
 ## Tests
 

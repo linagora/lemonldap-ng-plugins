@@ -9,6 +9,7 @@ use Test::More;
 use strict;
 use utf8;
 use IO::String;
+use POSIX ();
 use MIME::Base64 qw/encode_base64 encode_base64url/;
 use Crypt::JWT qw(decode_jwt encode_jwt);
 use JSON;
@@ -522,6 +523,63 @@ subtest 'exp, nbf and iat must be numbers' => sub {
     }
 };
 
+subtest 'parallel presentations of an assertion give one token' => sub {
+    my ( $rounds, %count ) = (10);
+    foreach my $round ( 1 .. $rounds ) {
+        my $jwt = signedAssertion( jti => "parallel-$round" );
+        pipe( my $gate, my $open ) or die $!;
+        my @children;
+        foreach ( 1 .. 6 ) {
+            pipe( my $in, my $out ) or die $!;
+            my $pid = fork // die $!;
+            unless ($pid) {
+                close $open;
+                sysread $gate, my $buf, 1;  # released when the parent closes it
+                my $res = eval { jwtBearer( $ras, 'rpid', assertion => $jwt ) };
+                syswrite $out, $res ? $res->[0] : "died: $@";
+                POSIX::_exit(0);            # not the END blocks of the tests
+            }
+            close $out;
+            push @children, [ $pid, $in ];
+        }
+        close $gate;
+        close $open;
+        my $won = 0;
+        foreach (@children) {
+            my ( $pid, $in ) = @$_;
+            my $status = <$in>;
+            waitpid $pid, 0;
+            $won++ if $status eq '200';
+        }
+        $count{$won}++;
+    }
+    is_deeply( \%count, { 1 => $rounds }, 'One winner in every round' )
+      or diag explain \%count;
+};
+
+subtest 'the `resource` of an assertion is not applied, and logged' => sub {
+    my @logs;
+    my $class = ref $ras->p->loadedModules->{
+        'Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrantServer'}
+      ->userLogger;
+    my $aud = sub {
+        my $jwt = signedAssertion(@_);
+        no strict 'refs';
+        no warnings 'redefine';
+        local *{"${class}::notice"} = sub { push @logs, $_[1] };
+        my $at =
+          expectJSON( jwtBearer( $ras, 'rpid', assertion => $jwt ) )
+          ->{access_token};
+        return expectJSON( introspect( $ras, 'rpid', $at ) )->{aud};
+    };
+    my $plain = $aud->( jti => 'resource-1' );
+    ok( !( grep { /`resource`/ } @logs ), 'Nothing logged without resource' );
+    my $res = $aud->( jti => 'resource-2', resource => 'https://x.example/' );
+    is_deeply( $res, $plain, 'Same audience' );
+    is( scalar( grep { /`resource`/ } @logs ), 1, 'Logged' );
+    ok( !( grep { /x\.example/ } @logs ), '... without its value' );
+};
+
 subtest 'a jti that is not a string is refused' => sub {
     for my $jti ( ['ref-1'], { id => 'ref-2' } ) {
         my $jwt = signedAssertion( jti => $jti );
@@ -530,6 +588,133 @@ subtest 'a jti that is not a string is refused' => sub {
         expectError( $res, 'invalid_grant',
             'A non-string jti ' . to_json($jti) );
     }
+};
+
+# Messages logged by $plugin during $code
+sub logsOf {
+    my ( $plugin, $code ) = @_;
+    my ( @logs, %saved );
+    no strict 'refs';
+    no warnings 'redefine';
+    foreach my $class ( map { ref $_ } $plugin->logger, $plugin->userLogger ) {
+        foreach my $level (qw(debug info notice warn error)) {
+            my $name = "${class}::$level";
+            next if exists $saved{$name};
+            $saved{$name} = $class->can($level);
+            *{$name} = sub {
+                push @logs, $_[1] if scalar(caller) eq ref $plugin;
+            };
+        }
+    }
+    my $res = eval { $code->() };
+    my $err = $@;
+    foreach ( keys %saved ) {
+        if ( $saved{$_} ) { *{$_} = $saved{$_} }
+
+        # The class has no such method, AUTOLOAD does it
+        else { undef *{$_} }
+    }
+    die $err if $err;
+    return ( $res, @logs );
+}
+
+# The value sent is "x\nforged": it must be logged, on a single line
+sub expectOneLine {
+    my ( $plugin, $name, $code ) = @_;
+    my ( $res, @logs ) = logsOf( $plugin, $code );
+    ok( ( grep { /x.forged/s } @logs ), "$name: value logged" );
+    ok( !( grep { /[\r\n]/ } @logs ), "$name: on one line" )
+      or diag explain \@logs;
+    return $res;
+}
+
+subtest 'non-ASCII authorization_details' => sub {
+    my $oidc =
+      $ras->p->loadedModules->{'Lemonldap::NG::Portal::Issuer::OpenIDConnect'};
+    local $oidc->rpOptions->{rp}
+      ->{oidcRPMetaDataOptionsAuthorizationDetailsTypes} = 'payment_initiation';
+    my $note = "\x{263a}\x{e9}";
+    my $res  = jwtBearer(
+        $ras, 'rpid',
+        assertion => signedAssertion(
+            authorization_details => [
+                {
+                    type => 'payment_initiation',
+                    note => $note
+                }
+            ]
+        )
+    );
+    is( $res->[0], 200, 'Accepted' );
+    my $json = JSON->new->utf8->decode( $res->[2]->[0] );
+    ok( $json->{authorization_details}->[0]->{note} eq $note, 'In the response' );
+    my $data = $oidc->getAccessToken( $json->{access_token} )->data;
+    my $stored = $data->{_rar_details};
+    unlike( $stored, qr/[^\x00-\x7f]/, 'Stored as ASCII' );
+    ok( from_json($stored)->[0]->{note} eq $note, '... with the same value' );
+};
+
+subtest 'log lines cannot be forged' => sub {
+    my $plugin = $ras->p->loadedModules->{
+        'Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrantServer'};
+    my $jwt = sub {
+        return join '.', map( { encode_base64url( to_json($_) ) } @_ ), 'sig';
+    };
+    my $typ = 'oauth-id-jag+jwt';
+    my $bad = "x\nforged";
+    foreach (
+        [ typ => $jwt->( { alg => 'RS256', typ => $bad }, {} ) ],
+        [ alg => $jwt->( { alg => "HS$bad", typ => $typ }, {} ) ],
+        [ iss => $jwt->( { alg => 'RS256', typ => $typ }, { iss => $bad } ) ],
+        [ sub => signedAssertion( sub => $bad ) ],
+      )
+    {
+        my ( $name, $assertion ) = @$_;
+        local $plugin->conf->{userControl} = '';
+        expectError(
+            expectOneLine(
+                $plugin, $name,
+                sub { jwtBearer( $ras, 'rpid', assertion => $assertion ) }
+            ),
+            'invalid_grant',
+            $name
+        );
+    }
+};
+
+subtest 'Single use with Redis' => sub {
+    # Its store overwrites the records: only SET NX is exclusive
+    {
+        package t::FakeRedis;
+        our @ISA = ('Apache::Session::File');
+        our ( %db, @args, $down );
+        sub _getRedis { return bless {}, 't::FakeRedis::Connection' }
+
+        package t::FakeRedis::Connection;
+        sub set {
+            my ( $self, $key, $value, @args ) = @_;
+            die 'Connection refused' if $down;
+            @t::FakeRedis::args = @args;
+            return undef
+              if exists $t::FakeRedis::db{$key} and grep { $_ eq 'NX' } @args;
+            $t::FakeRedis::db{$key} = $value;
+            return 'OK';
+        }
+    }
+    require Apache::Session::File;
+    my $plugin = $ras->p->loadedModules->{
+        'Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrantServer'};
+    local $plugin->conf->{oidcStorage}        = 't::FakeRedis';
+    local $plugin->conf->{oidcStorageOptions} =
+      $plugin->conf->{globalStorageOptions};
+    ok( $plugin->_consumeJti( 'iss', "\x{263a}", 60 ), 'First one' );
+    ok( !$plugin->_consumeJti( 'iss', "\x{263a}", 60 ), 'Not twice' );
+    is_deeply( \@t::FakeRedis::args, [ 'EX', 61, 'NX' ], 'Expires' );
+    my ($record) = values %t::FakeRedis::db;
+    is( from_json($record)->{_session_kind},
+        $plugin->oidc->sessionKind, 'Stored as a session' );
+    local $t::FakeRedis::down = 1;
+    ok( !$plugin->_consumeJti( 'iss', 'other', 60 ), 'Refused when Redis is down' );
 };
 
 clean_sessions();

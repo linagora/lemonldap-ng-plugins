@@ -19,7 +19,7 @@ use Encode qw(encode_utf8);
 use Lemonldap::NG::Common::Apache::Session;
 use Lemonldap::NG::Common::JWT qw(getJWTHeader);
 use Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrant::Util
-  qw(numeric_date ID_JAG_TYP RAR_SESSION_KEY);
+  qw(for_log numeric_date ID_JAG_TYP RAR_SESSION_KEY);
 use Lemonldap::NG::Portal::Main::Constants qw(
   PE_OK
   PE_SENDRESPONSE
@@ -39,10 +39,28 @@ use constant SID_INDEX_PREFIX => 'idjag-sid:';
 
 # INTERFACE
 use constant hook => {
+    oidcGotTokenRequest  => 'refuseRepeatedParameters',
     oidcGotTokenExchange => 'handleIdentityAssertionGrant',
     oidcGenerateMetadata => 'advertiseIdentityChaining',
     oidcGenerateIDToken  => 'indexIdTokenSid',
 };
+
+# RFC 6749 section 3.2: parameters must not be repeated, except "resource" and
+# "audience" (RFC 8707, RFC 8693)
+sub refuseRepeatedParameters {
+    my ( $self, $req, $rp, $grant_type ) = @_;
+    return PE_OK unless $grant_type eq &TOKEN_EXCHANGE_GRANT;
+    my %seen;
+    return PE_OK
+      unless grep { !/^(?:resource|audience)$/ and $seen{$_}++ }
+      $req->parameters->keys;
+
+    $self->userLogger->error(
+        "Token exchange with repeated parameters refused for RP $rp");
+    $req->response(
+        $self->oidc->sendOIDCError( $req, 'invalid_request', 400 ) );
+    return PE_SENDRESPONSE;
+}
 
 # Entry point: called for every RFC 8693 token exchange request.
 #
@@ -109,7 +127,9 @@ sub _run {
     my $target = $self->_findTargetRp($audience);
     unless ($target) {
         $self->userLogger->error(
-            "No relying party declares $audience as ID-JAG audience");
+            'No relying party declares '
+              . for_log($audience)
+              . ' as ID-JAG audience' );
         return $oidc->sendOIDCError( $req, 'invalid_target', 400 );
     }
 
@@ -151,6 +171,14 @@ sub _run {
     #    subject token itself was granted, and the target RP policy applies on
     #    top of that.
     my $scope = $self->_assertedScope( $req, $target, $tokenData );
+
+    # An assertion without scope may be read as unrestricted: do not issue one
+    # to a client whose requested scopes were all refused.
+    if ( $scope !~ /\S/ and ( scalar $req->param('scope') // '' ) =~ /\S/ ) {
+        $self->userLogger->error(
+            "No requested scope can be granted to RP $rp for $target");
+        return $oidc->sendOIDCError( $req, 'invalid_scope', 400 );
+    }
 
     # 7. Build and sign the assertion
     my $expiration =
@@ -356,7 +384,7 @@ sub _getUserData {
     }
     else {
         $self->userLogger->error(
-            "Unsupported subject_token_type for ID-JAG: $type");
+            'Unsupported subject_token_type for ID-JAG: ' . for_log($type) );
         return;
     }
 
@@ -630,6 +658,10 @@ sub _getDataFromIdToken {
     my %store = %{ $opts{storageModuleOptions} || {} };
     $store{backend} = $opts{storageModule};
 
+    my $grants = $self->p->loadedModules
+      ->{'Lemonldap::NG::Portal::Plugins::OIDCGrantManagement'};
+    undef $grants unless $grants and $grants->can('isRevoked');
+
     my $sessions = Lemonldap::NG::Common::Apache::Session->searchOn( \%store,
         '_oidc_sid', $sid );
 
@@ -643,7 +675,12 @@ sub _getDataFromIdToken {
         my $session =
           $oidc->getOpenIDConnectSession( $id, 'refresh_token',
             hashStore => 0 );
-        return $session->data if $session;
+        next unless $session;
+
+        # The ID Token itself was checked by oidc-grant-management, but this
+        # session may belong to another grant, revoked since.
+        next if $grants and $grants->isRevoked( $session->data );
+        return $session->data;
     }
 
     $self->userLogger->error("No session found for ID Token sid $sid");
@@ -739,7 +776,7 @@ sub _verifySelfIssuedJwt {
     }
     unless ( ( $header->{alg} || '' ) eq $alg ) {
         $self->logger->error( "ID Token is signed with "
-              . ( $header->{alg} || 'nothing' )
+              . for_log( $header->{alg} || 'nothing' )
               . " instead of $alg" );
         return;
     }
@@ -773,7 +810,7 @@ sub _verifySelfIssuedJwt {
                 'ID Token payload is not a JSON object');
             return;
         }
-        $self->logger->debug("Unable to verify ID Token: $@");
+        $self->logger->debug( 'Unable to verify ID Token: ' . for_log($@) );
     }
 
     return;

@@ -14,9 +14,11 @@ use strict;
 use Mouse;
 use Digest::SHA qw(sha256_hex);
 use Encode qw(encode_utf8);
+use JSON qw(to_json);
 use Lemonldap::NG::Common::JWT qw(getJWTHeader getJWTPayload);
+use Lemonldap::NG::Common::Session;
 use Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrant::Util
-  qw(numeric_date ID_JAG_TYP RAR_SESSION_KEY);
+  qw(for_log numeric_date ID_JAG_TYP RAR_SESSION_KEY);
 use Lemonldap::NG::Portal::Main::Constants qw(
   PE_OK
   PE_SENDRESPONSE
@@ -128,7 +130,7 @@ sub _run {
     $header = {} unless ref $header eq 'HASH';
     unless ( ( $header->{typ} || '' ) eq ID_JAG_TYP ) {
         $self->userLogger->error( 'JWT Bearer assertion is not an ID-JAG (typ '
-              . ( $header->{typ} || 'missing' )
+              . for_log( $header->{typ} || 'missing' )
               . ')' );
         return $oidc->sendOIDCError( $req, 'invalid_grant', 400 );
     }
@@ -139,7 +141,7 @@ sub _run {
     if ( !$alg or $alg eq 'none' or $alg =~ /^HS/ ) {
         $self->userLogger->error(
             "ID-JAG must be signed with an asymmetric algorithm, got "
-              . ( $alg || 'nothing' ) );
+              . for_log( $alg || 'nothing' ) );
         return $oidc->sendOIDCError( $req, 'invalid_grant', 400 );
     }
 
@@ -155,7 +157,8 @@ sub _run {
     my $op = $self->_findTrustedOp($iss);
     unless ($op) {
         $self->userLogger->error(
-            "ID-JAG issued by an untrusted identity provider: $iss");
+            'ID-JAG issued by an untrusted identity provider: '
+              . for_log($iss) );
         return $oidc->sendOIDCError( $req, 'invalid_grant', 400 );
     }
 
@@ -258,7 +261,9 @@ sub _run {
     my $sessionInfo = $self->_lookupUser( $req, $user, $op );
     unless ($sessionInfo) {
         $self->userLogger->error(
-            "ID-JAG subject $user is unknown to this server");
+            'ID-JAG subject '
+              . for_log($user)
+              . ' is unknown to this server' );
         return $oidc->sendOIDCError( $req, 'invalid_grant', 400 );
     }
 
@@ -280,6 +285,11 @@ sub _run {
             return $oidc->sendOIDCError( $req, 'access_denied', 400 );
         }
     }
+
+    # The value comes from another server: keep it out of the log line
+    $self->userLogger->notice( "ID-JAG presented by RP $rp carries a "
+          . '`resource`, which does not restrict the access token' )
+      if defined $claims->{resource};
 
     # 11. Burn the assertion, then mint the local access token
     unless ( $self->_consumeJti( $claims->{iss}, $claims->{jti},
@@ -309,7 +319,14 @@ sub _run {
     # what this server's own policy accepts. The remote provider is trusted for
     # identity, not to hand out fine-grained rights over our APIs.
     my $details = $self->_acceptedAuthorizationDetails( $claims, $rp );
-    $extra->{ &RAR_SESSION_KEY } = $details if $details;
+
+    # Same form as in oidc-rar: ASCII JSON when it holds non-ASCII characters,
+    # which some session backends (File) do not give back as they were
+    $extra->{ &RAR_SESSION_KEY } =
+        to_json($details) =~ /[^\x00-\x7f]/
+      ? to_json( $details, { ascii => 1, canonical => 1 } )
+      : $details
+      if $details;
 
     my $access_token =
       $oidc->newAccessToken( $req, $rp, $scope, $session->data, $extra );
@@ -332,15 +349,18 @@ sub _run {
         user => $sessionInfo->{ $self->conf->{whatToTrace} },
     );
 
+    # ASCII JSON: before LLNG 3.0, the core does not encode wide characters
     return $self->p->sendJSONresponse(
         $req,
-        {
-            access_token => "$access_token",
-            token_type   => 'Bearer',
-            expires_in   => $expires_in + 0,
-            scope        => "$scope",
-            ( $details ? ( authorization_details => $details ) : () ),
-        }
+        to_json( {
+                access_token => "$access_token",
+                token_type   => 'Bearer',
+                expires_in   => $expires_in + 0,
+                scope        => "$scope",
+                ( $details ? ( authorization_details => $details ) : () ),
+            },
+            { ascii => 1 }
+        )
     );
 }
 
@@ -385,30 +405,66 @@ sub _consumeJti {
     my $jtiBytes = utf8::is_utf8($jti) ? encode_utf8($jti) : $jti;
     my $id = sha256_hex( JTI_INDEX_PREFIX . $issBytes . '|' . $jtiBytes );
 
-    my $existing = $self->p->getApacheSession(
+    # Creating the record is the check: of two concurrent presentations, only
+    # one creates it.
+    return $self->_createOnce(
         $id,
-        kind      => $self->oidc->sessionKind,
-        hashStore => 0,
-    );
-    return 0 if $existing;
-
-    my $session = $self->p->getApacheSession(
-        $id,
-        kind => $self->oidc->sessionKind,
-        info => {
+        {
             _type  => 'idjag_jti',
             _utime => time() - $self->conf->{timeout} + $ttl,
             iss    => $issBytes,
             jti    => $jtiBytes,
         },
-        force     => 1,
-        hashStore => 0,
+        $ttl
     );
-    unless ($session) {
-        $self->logger->error('Unable to record ID-JAG jti');
-        return 0;
+}
+
+# Create a session under a fixed id. True for a single caller, false if the
+# record exists.
+sub _createOnce {
+    my ( $self, $id, $info, $ttl ) = @_;
+    my %opts   = $self->oidc->_storeOpts;
+    my $module = $opts{storageModule};
+    my %args   = (
+        %opts,
+        hashStore => 0,
+        kind      => $self->oidc->sessionKind,
+    );
+
+    # Stores without an exclusive creation overwrite the record. This read also
+    # loads the storage module.
+    return 0
+      unless Lemonldap::NG::Common::Session->new( { %args, id => $id } )->error;
+
+    # The Redis store is one of them, but Redis can do it
+    if ( $module->can('_getRedis') ) {
+        my $created = eval {
+            $module->_getRedis( { %{ $opts{storageModuleOptions} || {} } } )
+              ->set(
+                $id,
+                to_json( {
+                        %$info,
+                        _session_id   => $id,
+                        _session_kind => $self->oidc->sessionKind,
+                    }
+                ),
+                'EX', int($ttl) + 1, 'NX'
+              );
+        };
+        $self->logger->error("Unable to write in Redis: $@") if $@;
+        return $created ? 1 : 0;
     }
-    return 1;
+
+    # File, SQL (primary key) and LDAP fail if the id exists. `setId` only
+    # creates, whereas `id` with `force` would update a record created meanwhile.
+    my $session = Lemonldap::NG::Common::Session->new( {
+            %args,
+            storageModuleOptions =>
+              { %{ $opts{storageModuleOptions} || {} }, setId => $id },
+            info => $info,
+        }
+    );
+    return $session->error ? 0 : 1;
 }
 
 # Resolve the asserted subject through the local user backends. There is no
@@ -446,7 +502,7 @@ sub _lookupUser {
     my $error = $self->p->process($req);
     if ( $error != PE_OK ) {
         $self->logger->info(
-            "ID-JAG: user '$user' not found (error: $error)");
+            "ID-JAG: user '" . for_log($user) . "' not found (error: $error)" );
         return;
     }
 
@@ -485,6 +541,12 @@ sub _acceptedAuthorizationDetails {
             "ID-JAG: no authorization_details type accepted by $rp");
         return;
     }
+
+    # The core may give the claims as UTF-8 bytes: the response and the session
+    # expect characters
+    my $json = to_json( \@kept );
+    return eval { JSON->new->utf8->decode($json) } || \@kept
+      unless $json =~ /[^\x00-\xff]/;
     return \@kept;
 }
 
