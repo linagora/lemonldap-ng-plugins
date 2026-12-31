@@ -157,6 +157,45 @@ my $op = LLNG::Manager::Test->new( {
                     oidcRPMetaDataOptionsCIBAMode              => 'poll',
                     oidcRPMetaDataOptionsRedirectUris => 'http://rp.com/',
                 },
+                rp_mfa => {
+                    oidcRPMetaDataOptionsDisplayName           => "rp_mfa",
+                    oidcRPMetaDataOptionsIDTokenExpiration     => 3600,
+                    oidcRPMetaDataOptionsIDTokenSignAlg        => "RS256",
+                    oidcRPMetaDataOptionsClientID              => "rpid_mfa",
+                    oidcRPMetaDataOptionsClientSecret          => "rpsecret_mfa",
+                    oidcRPMetaDataOptionsUserIDAttr            => "",
+                    oidcRPMetaDataOptionsAccessTokenExpiration => 3600,
+                    oidcRPMetaDataOptionsBypassConsent         => 1,
+                    oidcRPMetaDataOptionsAllowCIBA             => 1,
+                    oidcRPMetaDataOptionsCIBAMode              => 'poll',
+                    oidcRPMetaDataOptionsAuthnLevel => 3,
+                },
+                rp_low => {
+                    oidcRPMetaDataOptionsDisplayName           => "rp_low",
+                    oidcRPMetaDataOptionsIDTokenExpiration     => 3600,
+                    oidcRPMetaDataOptionsIDTokenSignAlg        => "RS256",
+                    oidcRPMetaDataOptionsClientID              => "rpid_low",
+                    oidcRPMetaDataOptionsClientSecret          => "rpsecret_low",
+                    oidcRPMetaDataOptionsUserIDAttr            => "",
+                    oidcRPMetaDataOptionsAccessTokenExpiration => 3600,
+                    oidcRPMetaDataOptionsBypassConsent         => 1,
+                    oidcRPMetaDataOptionsAllowCIBA             => 1,
+                    oidcRPMetaDataOptionsCIBAMode              => 'poll',
+                    oidcRPMetaDataOptionsAuthnLevel => 1,
+                },
+                rp_level_rule => {
+                    oidcRPMetaDataOptionsDisplayName           => "rp_level_rule",
+                    oidcRPMetaDataOptionsIDTokenExpiration     => 3600,
+                    oidcRPMetaDataOptionsIDTokenSignAlg        => "RS256",
+                    oidcRPMetaDataOptionsClientID              => "rpid_level_rule",
+                    oidcRPMetaDataOptionsClientSecret          => "rpsecret_level_rule",
+                    oidcRPMetaDataOptionsUserIDAttr            => "",
+                    oidcRPMetaDataOptionsAccessTokenExpiration => 3600,
+                    oidcRPMetaDataOptionsBypassConsent         => 1,
+                    oidcRPMetaDataOptionsAllowCIBA             => 1,
+                    oidcRPMetaDataOptionsCIBAMode              => 'poll',
+                    oidcRPMetaDataOptionsRule => '$authenticationLevel >= 3',
+                },
                 rp_public => {
                     oidcRPMetaDataOptionsDisplayName           => "RP public",
                     oidcRPMetaDataOptionsIDTokenExpiration     => 3600,
@@ -1281,6 +1320,176 @@ subtest "CIBA: a public client is refused" => sub {
         length => length($query),
     );
     expectReject( $res, 400, 'unauthorized_client' );
+};
+
+# Authentication level required by the RP
+sub bcAuthorize {
+    my ( $client, %opts ) = @_;
+    my $query = buildForm( {
+            client_id     => "rpid$client",
+            client_secret => "rpsecret$client",
+            scope         => 'openid',
+            login_hint    => 'dwho',
+    } );
+    return $op->_post(
+        '/oauth2/bc-authorize',
+        IO::String->new($query),
+        accept => 'application/json',
+        length => length($query),
+        %opts,
+    );
+}
+
+sub approve {
+    my ( $auth_req_id, %extra ) = @_;
+    my $body =
+      to_json( { auth_req_id => $auth_req_id, status => 'approved', %extra } );
+    expectJSON(
+        $op->_post(
+            '/oauth2/ciba-callback',
+            IO::String->new($body),
+            accept => 'application/json',
+            type   => 'application/json',
+            length => length($body),
+            custom => { HTTP_AUTHORIZATION => 'Bearer callback_secret' },
+        )
+    );
+}
+
+sub cibaGrant {
+    my ( $client, $auth_req_id ) = @_;
+    my $query = buildForm( {
+            client_id     => "rpid$client",
+            client_secret => "rpsecret$client",
+            grant_type    => 'urn:openid:params:grant-type:ciba',
+            auth_req_id   => $auth_req_id,
+    } );
+    return $op->_post(
+        '/oauth2/token',
+        IO::String->new($query),
+        accept => 'application/json',
+        length => length($query),
+    );
+}
+
+sub cibaConf {
+    return $op->p->loadedModules
+      ->{'Lemonldap::NG::Portal::Plugins::OIDCCIBA'}->conf;
+}
+
+sub levelRules {
+    return $op->p->loadedModules
+      ->{'Lemonldap::NG::Portal::Issuer::OpenIDConnect'}->rpLevelRules;
+}
+
+sub userSessionId {
+    my ($auth_req_id) = @_;
+    return $op->p->loadedModules
+      ->{'Lemonldap::NG::Portal::Plugins::OIDCCIBA'}
+      ->_getCibaSession($auth_req_id)->{user_session_id};
+}
+
+sub expectLevelRefusal {
+    my ($auth_req_id) = @_;
+    my $sid = userSessionId($auth_req_id);
+    ok( $sid, 'a user session exists' );
+    expectReject( cibaGrant( '_mfa', $auth_req_id ), 400, 'access_denied' );
+    ok( !$op->p->getApacheSession( $sid, kind => 'SSO' ),
+        'the user session is removed' );
+    expectReject( cibaGrant( '_mfa', $auth_req_id ), 400, 'invalid_grant' );
+}
+
+subtest "CIBA authentication level: direct path" => sub {
+    my $id = $op->login('dwho');
+
+    $res = bcAuthorize( '_mfa', cookie => "lemonldap=$id" );
+    expectReject( $res, 403, 'access_denied' );
+
+    # The Demo session is worth level 1
+    my $tokens =
+      expectJSON( bcAuthorize( '_low', cookie => "lemonldap=$id" ) );
+    ok( $tokens->{access_token}, 'sufficient level: access_token' );
+    is( getJWTPayload( $tokens->{id_token} )->{acr},
+        'loa-1', 'acr is the session level' );
+
+    $op->_get( '/', cookie => "lemonldap=$id", query => 'logout' );
+};
+
+subtest "CIBA authentication level: channel level unset or too low" => sub {
+    for my $level ( undef, 2 ) {
+        local cibaConf()->{oidcServiceCibaAuthnLevel} = $level;
+        @ciba_notifications = ();
+        expectReject( bcAuthorize('_mfa'), 403, 'access_denied' );
+        is( scalar(@ciba_notifications), 0, 'the device is not notified' );
+    }
+};
+
+subtest "CIBA authentication level: sufficient channel level" => sub {
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    @ciba_notifications = ();
+
+    my $auth_req_id = expectJSON( bcAuthorize('_mfa') )->{auth_req_id};
+    ok( $auth_req_id, 'Got auth_req_id' );
+    is( scalar(@ciba_notifications), 1, 'the device is notified' );
+    approve($auth_req_id);
+
+    my $session =
+      $op->p->getApacheSession( userSessionId($auth_req_id), kind => 'SSO' );
+    is( $session->data->{authenticationLevel}, 3, 'level is in the session' );
+
+    my $tokens = expectJSON( cibaGrant( '_mfa', $auth_req_id ) );
+    ok( $tokens->{access_token}, 'Got access_token' );
+    is( getJWTPayload( $tokens->{id_token} )->{acr},
+        'loa-3', 'acr is the channel level' );
+};
+
+subtest "CIBA authentication level: the access rule sees it" => sub {
+    expectReject( bcAuthorize('_level_rule'), 403, 'access_denied' );
+
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    ok( expectJSON( bcAuthorize('_level_rule') )->{auth_req_id},
+        'the rule is satisfied by the channel level' );
+};
+
+subtest "CIBA authentication level: requirement raised before issuance" =>
+  sub {
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    my $auth_req_id = expectJSON( bcAuthorize('_mfa') )->{auth_req_id};
+    approve($auth_req_id);
+
+    local levelRules()->{rp_mfa} = sub { 4 };
+    expectLevelRefusal($auth_req_id);
+  };
+
+subtest "CIBA authentication level: channel level lowered before approval" =>
+  sub {
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    my $auth_req_id = expectJSON( bcAuthorize('_mfa') )->{auth_req_id};
+
+    cibaConf()->{oidcServiceCibaAuthnLevel} = 1;
+    approve($auth_req_id);
+    expectLevelRefusal($auth_req_id);
+  };
+
+subtest "CIBA authentication level: the callback cannot choose it" => sub {
+    local cibaConf()->{oidcServiceCibaAuthnLevel} = 3;
+    my $auth_req_id = expectJSON( bcAuthorize('_mfa') )->{auth_req_id};
+    approve(
+        $auth_req_id,
+        authenticationLevel => 5,
+        acr                 => 'loa-5'
+    );
+
+    local levelRules()->{rp_mfa} = sub { 4 };
+    expectLevelRefusal($auth_req_id);
+};
+
+subtest "CIBA authentication level: RP without required level" => sub {
+    my $auth_req_id = expectJSON( bcAuthorize('') )->{auth_req_id};
+    approve($auth_req_id);
+    my $tokens = expectJSON( cibaGrant( '', $auth_req_id ) );
+    is( getJWTPayload( $tokens->{id_token} )->{acr},
+        'loa-0', 'acr is unchanged with the parameter unset' );
 };
 
 clean_sessions();
