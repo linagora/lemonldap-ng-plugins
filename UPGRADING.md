@@ -7,8 +7,18 @@ by replacing the files.
 The full list of changes is in [CHANGELOG.md](CHANGELOG.md) — this document is
 the subset that requires a decision.
 
-## Unreleased
+## v0.8.0
 
+- **Minimum supported LemonLDAP::NG is now 2.24.0** for the 17 plugins listed in
+  the changelog. Upgrade LLNG first: on 2.23, `lemonldap-ng-store` refuses this
+  release of the plugins and `apt` keeps the installed one, which gets no more
+  fixes, security fixes included.
+- **new-manager**: this plugin is removed, LLNG 2.24 has the same interface.
+  Remove `newManager` from `enabledModules`, then the plugin, **before**
+  upgrading LLNG: its files are at the same paths as those of LLNG 2.24. With the
+  store, removing it after the upgrade deletes files of LLNG: reinstall the
+  manager package in that case. If you stay on LLNG 2.23, the last version of
+  the plugin (0.7.5) gets no more fixes: go back to the historical interface.
 - **twake**: `Crypt::URandom` is now required (Debian:
   `libcrypt-urandom-perl`). Install it before upgrading: without it, the
   plugin does not load and **the whole portal fails to start**.
@@ -16,26 +26,36 @@ the subset that requires a decision.
   from a cryptographically secure generator and should be renewed: delete the
   accounts and create new ones. This includes the accounts created through the
   admin token API: they are hidden from the user's page, so delete and recreate
-  them through that API. Deleting an account also removes its password from
-  the user's aggregate entry (`uid=<mail>` under `twakeAppLdapBranch`); a
-  failure of that step is only logged (`LDAP Delete error (Outlook)`), so check
-  the logs. Accounts created under a former mail address of a user are not
-  listed any more: check the entries of that address in the directory.
-- **oidc-ciba**: the authentication level required by the RP
-  (`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) is now enforced.
-  With the external authentication channel, set `oidcServiceCibaAuthnLevel` to
-  the level an authentication through that channel is really worth. Left unset
-  (`0`), **every RP that requires a level refuses the external channel**; with
-  `defaultAuthnLevel` set, that means every CIBA RP without its own level. Once
-  set, the parameter also changes the `acr` of the ID token and the
-  `$authenticationLevel` seen by access and scope rules. Refresh tokens already
-  issued are not affected: revoke them if some were obtained below the required level.
-- **oidc-ciba**: `acr_values` now raises the required level, even if the RP
-  requires none. A client sending a value mapped in
-  `oidcServiceMetaDataAuthnContext` is refused when the user's session (direct
-  approval) or `oidcServiceCibaAuthnLevel` (external channel) is below it.
-  While that parameter is unset (`0`), every mapped value is refused on the
-  external channel.
+  them through that API. Deleting an account also removes its password from the
+  user's aggregate entry (`uid=<mail>` under `twakeAppLdapBranch`). Accounts
+  created under a former mail address of a user are not listed any more: check
+  the entries of that address in the directory.
+- **twake**: `POST /deviceaccounts/add` and `/deviceaccounts/del` with the
+  session cookie now require the `token` of the `/deviceaccounts` page of the
+  same session. A script or an application that calls them with a cookie gets a
+  403: use the admin token API (`twakeAdminTokens`). A custom
+  `displayAppAccounts.tpl` template must keep the hidden field `token`. Pages
+  open during the upgrade must be reloaded.
+- **twake**: application accounts can no longer be created nor deleted in the
+  session of another user (Impersonation, ContextSwitching). There is no option
+  to allow it: use the admin token API. Accounts created earlier this way are
+  not marked as such: if these plugins are enabled, ask the users to check their
+  list. A session already refreshed ("refresh my rights") before the upgrade is
+  not recognised: close the open sessions if this matters. With Impersonation,
+  at least one of `_user`, `uid` and `mail` must not be hidden
+  (`impersonationHiddenAttributes`, `hiddenAttributes`), else every user is
+  refused. If every attribute is hidden (`/./`), the plugin can't see the
+  impersonation and does not refuse it. Without Impersonation, a session
+  attribute whose name starts with `real_` (macro, attribute of a federation...)
+  may refuse its user: rename it, the logs give its name.
+- **twake**: `add` and `del`, token API included, now return an error 500 when
+  the Outlook entry (`uid=<mail>`) can't be updated, instead of a success with a
+  message in the logs. The request can be sent again. `add` returns 409 when
+  the account is deleted by another request during its creation. An account
+  whose `userPassword` is missing or can't be read can only be removed by an
+  administrator. The Outlook entry may still hold
+  passwords of accounts deleted before the upgrade: remove from its
+  `userPassword` the values that no `uid=<uid>_*` entry of the user has.
 - **krb-provisioning**: with Choice or Combination, set
   `krbProvisioningBackends` to the backends that own the Kerberos principals
   (keys of the choices, or names of the Combination modules). While it is
@@ -52,9 +72,9 @@ the subset that requires a decision.
 - **krb-provisioning**: an empty `krbPrincipalAttribute` now means `uid`, no
   longer the login. It is the name of a session variable, with the same case,
   which must be in `exportedVars` or `ldapExportedVars` (`dbiExportedVars` for
-  DBI): the LDAP attribute of the same name is no longer read. With
-  Active Directory, which usually has no `uid`, export `sAMAccountName` and set
-  the parameter to it. Users without the attribute are no longer provisioned: look
+  DBI): the LDAP attribute of the same name is no longer read. With Active
+  Directory, which usually has no `uid`, export `sAMAccountName` and set the
+  parameter to it. Users without the attribute are no longer provisioned: look
   for `KrbProvisioning: attribute` in the warnings.
 - **krb-provisioning**: users whose `krbPrincipalAttribute` has **several
   values** are no longer provisioned, nor those whose value contains
@@ -68,25 +88,72 @@ the subset that requires a decision.
   before they change their password.
 - **krb-provisioning**: a password changed in the session of another user
   (Impersonation, ContextSwitching) is no longer provisioned, nor in a session
-  opened by StayConnected or AutoSignin, until the next password login. With the `Proxy`
-  module, **provisioning stops** if `proxyAuthServiceImpersonation` is set.
+  opened by StayConnected or AutoSignin, until the next password login. With the
+  `Proxy` module, **provisioning stops** if `proxyAuthServiceImpersonation` is
+  set.
 - **krb-provisioning**: with Combination, a scheme that authenticates by LDAP
   and reads the user data elsewhere does not provision after the failure of
   another scheme, as in `[M and S, M] or [M, S]`.
+- **oidc-ciba**: the authentication level required by the RP
+  (`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) is now enforced.
+  With the external authentication channel, set `oidcServiceCibaAuthnLevel` to
+  the level an authentication through that channel is really worth. Left unset
+  (`0`), **every RP that requires a level refuses the external channel**; with
+  `defaultAuthnLevel` set, that means every CIBA RP without its own level. Once
+  set, the parameter also changes the `acr` of the ID token and the
+  `$authenticationLevel` seen by access and scope rules. Refresh tokens already
+  issued are not affected: revoke them if some were obtained below the
+  required level.
+- **oidc-ciba**: `acr_values` now raises the required level, even if the RP
+  requires none. A client sending a value mapped in
+  `oidcServiceMetaDataAuthnContext` is refused when the user's session (direct
+  approval) or `oidcServiceCibaAuthnLevel` (external channel) is below it.
+  While that parameter is unset (`0`), every mapped value is refused on the
+  external channel.
 - **oidc-ciba**: `issuerDBOpenIDConnectRule` now applies to CIBA. If it is
   restrictive, users it refuses no longer get tokens. With the external
   channel it sees the channel level as `$authenticationLevel`, and the request
   of the RP server in `$ip` or `$ENV{...}`. The user does not log in to the
   portal there: a rule on `$_auth`, for example, does not see the usual
   authentication module.
+- **oidc-ciba**: refresh tokens now depend on the SSO session, as those of the
+  authorization code grant. With the external channel, this is the session
+  created at the approval. An RP that needs refresh tokens which outlive it must
+  request the `offline_access` scope and have
+  `oidcRPMetaDataOptionsAllowOffline`; for direct approval, it needs
+  `oidcRPMetaDataOptionsBypassConsent` too. An RP that meets these conditions
+  now gets a refresh token even without `oidcRPMetaDataOptionsRefreshToken`.
+  Refresh tokens already issued are not changed.
+- **oidc-ciba**: plugins with an `oidcGenerateRefreshToken` hook now see the
+  CIBA refresh tokens. If the hook fails, the client gets `server_error` and
+  must send a new request.
+- **oidc-ciba**, **oidc-id-jag**: single use relies on the session backend. With
+  SQL, `id` must be the primary key of the table, as in the documentation of
+  LemonLDAP::NG. With a REST or SOAP backend, simultaneous requests may still
+  both get tokens.
+- **oidc-ciba**: upgrade all the nodes together: a node with the former version
+  can still give tokens twice or erase a decision.
+- **oidc-grant-management**: when a grant is revoked or expires, the tokens that
+  other clients obtained from it by token exchange stop too. ID tokens have a
+  new `grant_id` claim when they are issued under a grant.
+- **oidc-grant-management**: ID tokens and opaque access tokens issued before the
+  upgrade do not carry their grant: a revocation does not stop them before
+  they expire, except the access tokens obtained with an offline refresh token.
+  **Refresh tokens obtained by a token exchange** before the upgrade
+  are not linked to their grant either: they survive its revocation, and with
+  rotation they may be renewed without end. If a grant had to be revoked for
+  security reasons, **delete these sessions**.
+- **oidc-id-jag**: a client that requests only scopes it cannot have now gets
+  `invalid_scope`.
 - **oidc-jar** needs the Perl module `LWPx::ParanoidAgent` (Debian package
   `liblwpx-paranoidagent-perl`). Install it before upgrading: without it,
   every `request_uri` is refused.
 - **oidc-jar**: a `request_uri` on a loopback, private, link-local, shared
-  (`100.64.0.0/10`) or other special address is now refused. If your Relying Parties publish
-  request objects on internal hosts, set `oidcJarAllowPrivateHosts` to `1`,
-  which removes the filtering for all of them. Hosts reachable only through
-  IPv6 are not supported by the default agent either.
+  (`100.64.0.0/10`) or other special address is now refused. If your Relying
+  Parties publish request objects on internal hosts, set
+  `oidcJarAllowPrivateHosts` to `1`, which removes the filtering for all of
+  them. Hosts reachable only through IPv6 are not supported by the default agent
+  either.
 - **oidc-jar**, **oidc-federation**, **matrix**: the default agents do not use
   a proxy. `http_proxy` and `https_proxy` are ignored, so a portal that can only
   go out through a proxy gets a timeout or a connection error: `request_uri`,
@@ -101,18 +168,10 @@ the subset that requires a decision.
 
   Both options remove the address filtering of the portal: refuse internal
   destinations on the proxy.
-- **oidc-federation**, **matrix**: `192.0.0.0/24`, `198.18.0.0/15`,
-  `240.0.0.0/4` and `168.63.129.16` are now refused. For an internal Matrix
-  server there, use `oidcRPMetaDataOptionsTokenXMatrixInternalHosts`.
-- **oidc-federation**: an entity identifier with a space, a control character
-  or a non-ASCII character is refused: percent-encode them in the path, and use
-  the punycode form (`xn--...`) of the host name.
 - **oidc-jar**: request objects with a `zip` header are refused, encrypted or
   not. A Relying Party that compresses its JWE must stop doing so.
 - **oidc-jar**: `lwpSslOpts` now applies to this download. Check that it
   suits the hosts of your `request_uri`.
-- **oidc-federation**, **matrix**: hosts that are only reachable through IPv6
-  are now always refused by the default agent; some could be reached before.
 - **oidc-jar**, **oidc-federation**, **matrix**: `HTTPS_CA_FILE`,
   `HTTPS_CA_DIR` and `PERL_LWP_SSL_VERIFY_HOSTNAME` in the environment of the
   portal no longer turn the certificate or host name verification off. If you
@@ -120,9 +179,137 @@ the subset that requires a decision.
   `verify_hostname = 0` in `lwpSslOpts` is only honoured when none of these
   variables is set. The default agent now also uses the default CA of the
   system instead of `/etc/ssl/certs` only.
+- **oidc-jar**: a client that uses `request` or `request_uri` must sign its
+  **whole** request: `response_type`, `scope`, `redirect_uri`, and `state`,
+  `nonce`, `code_challenge`, `prompt`, `acr_values`, `claims`... when it uses
+  them. What is only in the URL is now ignored: the request is refused if
+  `response_type`, `scope` or `redirect_uri` is missing, and an unsigned
+  `state`, `nonce` or `code_challenge` is lost. OpenID Connect Core section 6.1
+  allows such partial objects, RFC 9101 does not. After the upgrade, look for
+  `JAR: ignored parameters, not in the request object` in the logs (level
+  `notice` for the main parameters, `info` for the others). LLNG used
+  as a client signs everything.
+- **oidc-jarm**: if `oidcOPMetaDataOptionsResponseMode` is `query.jwt`,
+  `fragment.jwt`, `form_post.jwt` or `jwt` for an OP that does not support JARM
+  and answers with plain parameters, **logins through this OP now fail**
+  (`JARM: OP ... sent an unsigned response`). Check that the
+  `response_modes_supported` of its metadata holds this mode, or choose a
+  standard one.
+- **oidc-par**: with `oidcRPMetaDataOptionsPAR` set to `required`, clients that
+  sent a registered `request_uri` or a `request` object without pushing it are
+  now refused. Set `allowed` for them, or have them use `/oauth2/par`.
+- **oidc-par**: requests pushed before the upgrade and not used yet are refused.
+  They last `oidcServicePushedAuthExpiration` seconds (60 by default): the users
+  concerned only have to start again. With several portals, upgrade them
+  together: a request pushed on one version is refused by the other.
+- **oidc-rar**: non-ASCII details are stored in another form in the sessions,
+  which an earlier version does not read: upgrade the portals of a cluster
+  together, with **oidc-id-jag** if it is used.
+- **oidc-rar**, **oidc-resource-indicators**, **oidc-grant-management**: a client
+  that signs or pushes its request must put `authorization_details`,
+  `resource`, `grant_management_action` and `grant_id` there. They are no longer
+  read from the URL in that case.
+- **oidc-federation**, **matrix**: `192.0.0.0/24`, `198.18.0.0/15`,
+  `240.0.0.0/4` and `168.63.129.16` are now refused. For an internal Matrix
+  server there, use `oidcRPMetaDataOptionsTokenXMatrixInternalHosts`.
+- **oidc-federation**: an entity identifier with a space, a control character
+  or a non-ASCII character is refused: percent-encode them in the path, and use
+  the punycode form (`xn--...`) of the host name.
+- **oidc-federation**, **matrix**: hosts that are only reachable through IPv6
+  are now always refused by the default agent; some could be reached before.
 - **oidc-federation**, **matrix**: remote servers must answer without
   compression, which the portal now asks for. This only matters for a server
   that compresses its answers unconditionally.
+- **oidc-federation**: a federated RP that is deactivated in the Manager stays
+  so, and its registration is refused. Registrations received by earlier
+  versions may have reactivated some RPs and removed their access rule: check
+  the `federation-...` entries of the configuration, and the versions saved by
+  `OpenID Connect Registration`.
+- **oidc-federation**: an RP configured by hand with
+  `oidcRPMetaDataOptionsFederationEntityId` is only reachable with its own
+  `client_id`. If it sends its entity ID as `client_id`, which used to give a
+  second RP without access rule, set `oidcRPMetaDataOptionsClientID` to the
+  entity ID.
+- **oidc-federation**: at most 2 trust chain resolutions run at the same time on
+  a host. When they are taken, a process refuses the RPs that it has not
+  resolved itself yet, or not for 1 hour and 15 minutes: users have to try
+  again. Adjust `oidcFederationMaxResolutions`, well below the number of portal
+  processes. The portal must be able to write in the `cache_root` of
+  `localSessionStorageOptions`, or else in the temporary directory: otherwise
+  **every resolution is refused** and an error is logged. Keep a rate limit on
+  `/oauth2/` in front of the portal.
+- **oidc-federation**: if an RP has a placeholder (`%SERVERENV:...%` for
+  example) in its `client_id` or federation entity ID, every portal process
+  needs its value, even if the RP is deactivated. If it is unset or empty, **new
+  resolutions and federated registrations are all refused**, and an error gives
+  the name of the RP: define the variable, or correct or delete this RP.
+- **oidc-federation**: a new registration replaces the `AuthMethod` of the RP,
+  removes `ClientSecret` and `Public`, and replaces `AllowOffline` if the chain
+  states `grant_types`. This is not new: check the RPs where you had changed
+  them.
+- **oidc-federation**: metadata stated by the immediate superior, `constraints`
+  and critical elements are now applied. An RP may get other redirect URIs than
+  its own, or be refused: check with the operator of the federation that its
+  statements are what they mean.
+- **oidc-federation**: a `redirect_uri` with a space or a non-ASCII character is
+  refused: percent-encode it.
+- **oidc-federation**: `client_name` loses `<`, `>`, `&`, `"`, `` ` ``, `\` and
+  invisible characters. RPs registered earlier keep their name until their next
+  registration: check the display names of the `federation-...` entries.
+- **oidc-federation**: a peer that called `federation_fetch` with a `client_id`
+  must use the entity ID of the RP
+  (`oidcRPMetaDataOptionsFederationEntityId`).
+- **matrix**: with LLNG older than 2.24, the access rule
+  (`oidcRPMetaDataOptionsRule`) and the scope rules of the target RP now apply
+  to the exchange. Check that they accept the users concerned, knowing that the
+  rules see the user database (with groups and macros) but no SSO session, and
+  that `$_oidc_grant_type` is `tokenexchange`. Refresh tokens already issued
+  keep their scope and are not checked again. **If you do not trust every client
+  that was allowed to use the exchange with these versions, revoke all the
+  offline refresh tokens**, whatever their `grant_type`.
+- **matrix**: with LLNG 2.20.0 to 2.21.1, the target RP must now
+  allow offline access (`oidcRPMetaDataOptionsAllowOffline`), as later versions
+  already require. Without it, exchanges are refused (`invalid_grant`).
+- **matrix**: a client that sends in the request another
+  `client_id` than the one it authenticates with, or the same parameter in the
+  query string and in the body, is now refused (`invalid_request`).
+- **matrix**: a Matrix server found by an SRV record must present
+  a certificate for its Matrix name (or for the host set in its `.well-known`
+  file), as the Matrix specification requires. If its certificate only covers
+  the SRV target, exchanges are refused: fix the certificate, or publish a
+  `.well-known/matrix/server` file that names the target with its port.
+- **code using `Lemonldap::NG::Common::Matrix`**: pass the second value of
+  `serverResolve` (list context) to `validateMatrixToken`, otherwise the
+  servers found by an SRV record may not be reached.
+- **store**: `lemonldap-ng-store` and `linagora-llng-build-manager-files` now
+  refuse a JSON file of `manager-overrides.d` whose content would become code in
+  the generated files, or would break them. This does not make an override
+  harmless: it can still set default values of the configuration, including
+  those that name modules or hold expressions. Only install plugins and stores
+  you trust. The build stops before writing anything, with
+  `Error [<file>]: <key>: <reason>`. All the plugins of this repository comply.
+  Check your own files and those of other stores. Are refused:
+  - constants that are not integers named `PE_*`;
+  - names of attributes and ctrees, types, forms, titles and leaves that are not
+    plain identifiers (letters, digits, `_`). A title with a space or a dash
+    must be replaced by an identifier, translated in `lang`;
+  - `"`, `\`, line breaks, control characters, `__KEY__` and JSON booleans (use
+    0 or 1) in the default values, select options, messages and help links, and
+    in the names and labels of `authPlugin`;
+  - in the same fields, `true` or `false` as the key of an object, and numbers
+    with leading zeros (`"007"`) or non-ASCII digits as its last value, such as
+    the label `v` of a select option. LLNG 2.24 wrote unreadable files with them,
+    without any error;
+  - infinite numbers (`1e999`), anywhere;
+  - `test` / `keyTest` regexps with a variable, code, non-ASCII characters or an
+    unusual sequence (`\c`, `\N`, `\Q`, `\p{...}`, backreferences, `(?i)`: use
+    `(?i:...)`).
+
+  The full list is in
+  [CONTRIBUTING.md](CONTRIBUTING.md#what-a-json-override-may-hold). `.pm` files
+  are not concerned: they are code, only install those you trust. The
+  `llng-build-manager-files` of LLNG itself does not do this check: with files
+  that do not come from a store, use the `linagora-` one.
 
 ## v0.7.5
 

@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## v0.8.0 - 2026-12-31
+
+Touched plugins bumped to **0.8.0** in lockstep (`reports` to 1.0.4). Security
+release: many components now refuse input they used to accept. **Read
+[UPGRADING.md](UPGRADING.md#v080) before deploying.**
+
+### General
+
+- **LLNG 2.24.0 is now the minimum version** of the 17 plugins that required
+  2.23.2: json-file, krb-provisioning, ldap-rest, oidc-acr-claims, oidc-ciba,
+  oidc-federation, oidc-global-scopes, oidc-grant-management, oidc-id-jag,
+  oidc-jar, oidc-jarm, oidc-par, oidc-rar, oidc-refresh-rule,
+  oidc-resource-indicators, oidc-scope-applications, pacc. CI now tests them on
+  2.24.0 and on the development version.
 
 ### twake
 
@@ -8,25 +21,32 @@
   and `{SSHA}` salts (now 8 bytes) are drawn from `Crypt::URandom`, a new
   dependency, instead of Perl's `rand()`. The password format is unchanged.
   **Passwords issued by earlier versions should be renewed**, see
-  [UPGRADING.md](UPGRADING.md#unreleased).
-
-### oidc-refresh-rule (new)
-
-- **Access rule checked at refresh**: with `oidcRPMetaDataOptionsRefreshRule`,
-  a refresh token is refused (`invalid_grant`) and deleted when the RP rule is
-  false. See the [README](plugins/oidc-refresh-rule/README.md).
-
-### reports
-
-- The browser detection of `/reports/apps` and `/reports/browsers` takes less
-  time on unusual User-Agents. The reports are unchanged.
+  [UPGRADING.md](UPGRADING.md#v080).
+- **Anti-CSRF token checked**: `POST /deviceaccounts/add` and
+  `/deviceaccounts/del` with the session cookie require the token of the page,
+  now bound to the session. The admin token API is unchanged. **Check
+  [UPGRADING.md](UPGRADING.md#v080) before deploying.**
+- **Session of another user**: accounts can't be created nor deleted with
+  Impersonation or ContextSwitching in progress, even after a refresh of the
+  session.
+- **Limit of 5 accounts** enforced with parallel requests: the accounts are
+  counted again once the new one is written. Simultaneous requests may all be
+  refused near the limit.
+- **Outlook entry (`uid=<mail>`) kept consistent with the accounts**, also with
+  parallel requests: the update is tried again when it fails. If it still fails,
+  the request returns an error: a new account is not kept, and an account to
+  delete stays in place. Before, a deleted account could leave its password
+  valid in this entry, and a new password could be missing there. **Check
+  [UPGRADING.md](UPGRADING.md#v080) before deploying.**
+- The admin token API works with the development version of LLNG 3.0
+  when Choice is not used.
 
 ### krb-provisioning
 
 - **Principal always read from the user entry**: `krbPrincipalAttribute` now
   defaults to `uid`, and the typed login is never used, neither at login nor
   after a password change. Without the attribute, the user is not provisioned
-  and a warning is logged. **Check [UPGRADING.md](UPGRADING.md#unreleased)
+  and a warning is logged. **Check [UPGRADING.md](UPGRADING.md#v080)
   before deploying.**
 - **Backends allowed to provision**: with Choice or Combination, only the
   backends listed in the new `krbProvisioningBackends` provision. Nothing is
@@ -50,7 +70,7 @@
   (`oidcRPMetaDataOptionsAuthnLevel`, or `defaultAuthnLevel`) applies to direct
   approval and to the external channel, whose level is declared in the new
   `oidcServiceCibaAuthnLevel`. **Check
-  [UPGRADING.md](UPGRADING.md#unreleased) before deploying.**
+  [UPGRADING.md](UPGRADING.md#v080) before deploying.**
 - **`acr_values` enforced**: a mapped value raises the required level, on both
   paths and again at issuance; it never lowers it (#282).
 - **Issuer-wide rule applied**: `issuerDBOpenIDConnectRule` is evaluated on
@@ -58,6 +78,45 @@
 - **Logs**: SSO session ids and `auth_req_id` are no longer written in
   cleartext by the plugin (#283). An `auth_req_id` with non-ASCII characters
   is now reported as unknown instead of failing with a server error.
+- **An approved request gives tokens once**, even to simultaneous polls: it is
+  consumed before the tokens are issued.
+- **The decision of the user is final**: a poll received at the same time can no
+  longer erase it, and only the first callback counts.
+- **Refresh tokens follow the rules of the core**: they depend on the SSO
+  session, unless `offline_access` was requested and is allowed for the RP.
+  **Check [UPGRADING.md](UPGRADING.md#v080) before deploying.**
+- `offline_access` is no longer in the scope of the tokens, access tokens
+  issued by direct approval are tied to the SSO session, and the
+  `oidcGenerateRefreshToken` hook is called.
+- A `login_hint` or an `auth_req_id` can no longer forge log lines.
+
+### oidc-grant-management
+
+- **A revoked grant stops all its tokens**: authorization codes, refresh tokens
+  and any subject token of a token exchange (internal, Native SSO, ID-JAG) are
+  refused with `invalid_grant` once the grant is revoked or expired. Only the
+  refresh was checked before. Introspection answers `active: false`.
+- **Exchanged tokens stay in the grant**, even when they are issued to another
+  client, and are refused with it. The grant is now recorded on opaque access
+  tokens and on the `device_secret`, and ID tokens have a new `grant_id` claim.
+- A revocation is seen at once by the other nodes: grants are no longer read
+  from the local cache.
+- **`replace` without `authorization_details`** now removes those of the grant
+  (#285).
+- Non-ASCII characters in the `authorization_details` of a grant are kept, with
+  every session backend.
+- Values received from the clients can no longer forge log lines.
+
+### oidc-id-jag
+
+- **Simultaneous presentations of an assertion** give a single access token.
+- The README now says that `resource` does not restrict the access token when an
+  assertion is consumed, and a notice is logged in that case (#286).
+- Non-ASCII characters in the `authorization_details` of an assertion are kept
+  when it is consumed.
+- A request whose scopes are all refused gets `invalid_scope`, instead of an
+  assertion without scope.
+- Values received from the clients can no longer forge log lines.
 
 ### oidc-jar
 
@@ -65,12 +124,71 @@
   `LWPx::ParanoidAgent` (new dependency), which refuses loopback, private,
   link-local, shared and other special addresses, and connects to the address
   that was checked. The new `oidcJarAllowPrivateHosts` restores
-  the previous agent. **Check [UPGRADING.md](UPGRADING.md#unreleased) before
+  the previous agent. **Check [UPGRADING.md](UPGRADING.md#v080) before
   deploying.**
 - Only `http` and `https` are accepted, and `lwpSslOpts` now applies.
 - Compressed request objects (`zip` header) are refused, in `request` and
   `request_uri`, encrypted or not, as well as control characters in their
   header.
+- **Only the signed parameters count** (RFC 9101 section 6.3): the parameters of
+  the URL that are not in the request object are ignored, instead of being
+  merged with it, whatever the plugin order. **Clients that sign only a part of
+  their request must be fixed first**, see
+  [UPGRADING.md](UPGRADING.md#v080).
+- **`jti` with a consent or a new authentication**: such a request no longer
+  fails with a replay error when the portal resumes it. The `jti` remains
+  single-use, also for simultaneous requests, and a refused consent uses it.
+
+### oidc-par
+
+- **Only the pushed parameters count** (RFC 9126 section 4): every parameter of
+  the pushed request is kept, `claims`, `resource` and `dpop_jkt` included, and
+  everything added to the URL is ignored. The list of known parameters is gone.
+- **`required` means pushed**: only a `request_uri` issued by the PAR endpoint
+  to this client is accepted. A registered `https` `request_uri` or a `request`
+  object sent directly no longer satisfies it.
+- A pushed `request_uri` and repeated parameters (`resource` excepted) are
+  refused with `invalid_request`. **Check
+  [UPGRADING.md](UPGRADING.md#v080) before deploying.**
+- **Single use enforced for simultaneous requests**: two uses of a `request_uri`
+  at the same time no longer give two codes. A refused consent uses it too.
+
+### oidc-jarm
+
+- **Unsigned responses refused** (client side): when the response mode of the OP
+  is a JARM one, a response without `response` is refused, errors included, and
+  the parameters next to a signed response are ignored (#287).
+
+### oidc-rar
+
+- Non-ASCII `authorization_details` are no longer encoded twice with
+  LLNG 2.24.0 and the File session backend.
+
+### oidc-resource-indicators
+
+- The scope rules of the Resource Servers apply to every authorization request,
+  whatever its other parameters.
+- `resource` is no longer lost when the user logs in and then sees the consent
+  form.
+
+### oidc-rar, oidc-resource-indicators, oidc-grant-management
+
+- `authorization_details`, `resource`, `grant_management_action` and `grant_id`
+  are read from the request object or the pushed request when there is one, and
+  a value added to the URL is ignored. This works with or without `oidc-par` and
+  `oidc-jar`, in any order.
+
+### oidc-jarm, oidc-par, oidc-rar, oidc-resource-indicators
+
+- **Logs**: the values sent by a client, or by a remote provider, are cut to 200
+  characters and their control characters replaced, so that they cannot forge
+  log lines.
+
+### oidc-refresh-rule (new)
+
+- **Access rule checked at refresh**: with `oidcRPMetaDataOptionsRefreshRule`,
+  a refresh token is refused (`invalid_grant`) and deleted when the RP rule is
+  false. See the [README](plugins/oidc-refresh-rule/README.md).
 
 ### oidc-federation
 
@@ -86,6 +204,44 @@
   and entity identifiers must be printable ASCII.
 - The fetch agent no longer writes in `lwpOpts` and `lwpSslOpts`, which other
   agents of the portal use.
+- **A federated registration no longer reactivates an RP**: it is refused if
+  the RP is deactivated in the Manager, or if any other RP of the configuration,
+  active or not, uses this entity ID. An RP that the portal did not load, for
+  example because its rule does not compile, keeps its access rule and its
+  other options. **Check [UPGRADING.md](UPGRADING.md#v080) before
+  deploying.**
+- Registering again an RP that has macros or scope rules works, and keeps them.
+  A `client_id` set by the administrator is kept too; if it is a placeholder,
+  the registration is refused. The
+  [README](plugins/oidc-federation/README.md#federation-aware-registration)
+  lists what a new registration replaces.
+- **An RP that declares an entity ID is never doubled**: when an RP of the
+  configuration has this `oidcRPMetaDataOptionsFederationEntityId`, active or
+  not, the entity ID is no longer resolved into a second RP without access rule.
+- **Simultaneous resolutions limited**: the new `oidcFederationMaxResolutions`
+  (2 by default) limits the trust chain resolutions running at the same time on
+  one host, all processes together. When they are all taken, an RP that a
+  process already knows is kept for up to 15 minutes after its usual hour.
+- An RP resolved on the fly is no longer kept after the end of the statements it
+  comes from.
+- A failed resolution is tried again after `oidcFederationCacheTTL`. Before,
+  the process that met it refused the client until the next reload.
+- **`constraints` enforced**: `max_path_length`, `naming_constraints` and
+  `allowed_entity_types`. A statement with a critical element that the plugin
+  does not know (`metadata_policy_crit`, `crit`) is refused, as well as a
+  malformed policy.
+- **Metadata stated by the immediate superior** replace those of the RP, before
+  the policies.
+- **Metadata policies**: `add` creates a parameter that is absent and applies
+  before `default` and the checks, and a `null` `value` removes the parameter,
+  as specified. Some federations were refused because of this.
+- A `redirect_uri` with a space, a control character or a non-ASCII character
+  is refused, at registration too: the portal took it as several URIs.
+- Markup and invisible characters are removed from `client_name`, and
+  configuration placeholders are refused at registration.
+- `federation_fetch` only answers for the entity IDs given by
+  `federation_list`, no longer for the `client_id` of any RP. Neither publishes
+  the RPs that the portal resolved by itself any more.
 
 ### matrix
 
@@ -100,6 +256,62 @@
 - Remote content is truncated and stripped of control characters in the logs.
 - A redirect to an URL without host is refused instead of failing with an
   exception.
+- **Access rule and scope rules of the target applied** with LLNG older than
+  2.24, which issued the tokens without them; LLNG 2.24 and later already do
+  it. A refused user gets `invalid_target` or `invalid_request`, and a request
+  left without any scope gets `invalid_scope`. **Check
+  [UPGRADING.md](UPGRADING.md#v080) before deploying.**
+- **Ambiguous requests refused** (`invalid_request`), with any LLNG: a repeated
+  parameter other than `audience` and `resource`, a `client_id` that is not the
+  one of the authenticated client, or a `scope` with non-ASCII characters.
+- **No refresh token with a refusal**: with LLNG older than 2.24, an exchange
+  refused after the rules (offline access not allowed, refusal by another
+  plugin) still returned a stored refresh token. It is no longer created, or it
+  is removed. With rotation enabled on the target, an accepted exchange returned
+  a refresh token that did not work: it now does, and the first refresh rotates
+  it.
+- **Certificate of the Matrix name required behind an SRV record**: the target
+  of the record is only used as the address to connect to. The `Host` header
+  and the SNI are the Matrix name too. Before, a certificate for the SRV target
+  was accepted, so a forged DNS answer could designate another server.
+- **Redirects**: `https` to `http` is refused whatever the version of LWP, and
+  a server found by an SRV record can no longer redirect the token validation.
+- No SNI is sent any more when the server is an IP address.
+- `Lemonldap::NG::Common::Matrix`: in list context, `serverResolve` returns the
+  URL of the SRV target as a second value, to be given to
+  `validateMatrixToken`. The first value now always holds the name to
+  authenticate.
+
+### pacc
+
+- **Strict mode**: a native `client_name` holding `&` is refused too.
+
+### captchetat
+
+- A malformed `token` is refused before being searched and is no longer written
+  in the logs.
+
+### reports
+
+- The browser detection of `/reports/apps` and `/reports/browsers` takes less
+  time on unusual User-Agents. The reports are unchanged.
+
+### store
+
+- **Content of JSON manager overrides checked**, at install time and by
+  `linagora-llng-build-manager-files`: names, constants, texts and `test` /
+  `keyTest` regexps are only accepted in a form that does not become code in the
+  files generated from them, nor breaks these files. This does not make an
+  override harmless: it can still set default values of the configuration,
+  including those that name modules or hold expressions. **Check
+  [UPGRADING.md](UPGRADING.md#v080) before deploying.** See
+  [CONTRIBUTING.md](CONTRIBUTING.md#what-a-json-override-may-hold).
+
+### new-manager (removed)
+
+- LLNG 2.24 ships the new manager interface, so this backport to LLNG 2.23 is no
+  longer provided. **Remove it before upgrading to LLNG 2.24**, see
+  [UPGRADING.md](UPGRADING.md#v080).
 
 ## v0.7.5 - 2026-12-05
 
