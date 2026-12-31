@@ -18,6 +18,18 @@ the subset that requires a decision.
   set, the parameter also changes the `acr` of the ID token and the
   `$authenticationLevel` seen by access and scope rules. Refresh tokens already
   issued are not affected: revoke them if some were obtained below the required level.
+- **oidc-ciba**: `acr_values` now raises the required level, even if the RP
+  requires none. A client sending a value mapped in
+  `oidcServiceMetaDataAuthnContext` is refused when the user's session (direct
+  approval) or `oidcServiceCibaAuthnLevel` (external channel) is below it.
+  While that parameter is unset (`0`), every mapped value is refused on the
+  external channel.
+- **oidc-ciba**: `issuerDBOpenIDConnectRule` now applies to CIBA. If it is
+  restrictive, users it refuses no longer get tokens. With the external
+  channel it sees the channel level as `$authenticationLevel`, and the request
+  of the RP server in `$ip` or `$ENV{...}`. The user does not log in to the
+  portal there: a rule on `$_auth`, for example, does not see the usual
+  authentication module.
 
 ## v0.7.5
 

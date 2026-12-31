@@ -3,6 +3,8 @@ package Lemonldap::NG::Portal::Plugins::OIDCCIBA;
 use strict;
 use Mouse;
 use JSON qw(decode_json encode_json);
+use Digest::SHA qw(sha256_hex);
+use Encode qw(encode);
 use Crypt::JWT qw(decode_jwt);
 use Lemonldap::NG::Common::JWT qw(getJWTHeader);
 use Lemonldap::NG::Common::UserAgent;
@@ -173,15 +175,23 @@ sub backchannelAuthentication {
     # that of the external channel, as declared by the administrator.
     $user_info->{authenticationLevel} = $self->_channelAuthnLevel;
 
-    # The RP rule is evaluated once the user is known, before the pending
+    # The rules are evaluated once the user is known, before the pending
     # session is created.
     $req->userData($user_info);
+    unless ( $self->_checkIssuerRule( $req, $user_info ) ) {
+        $self->userLogger->warn(
+            "CIBA: user $user refused by the OIDC service rule");
+        return $self->_cibaError( $req, 'access_denied', 403 );
+    }
+
     unless ( $self->_checkCibaRule( $req, $rp, $user_info ) ) {
         $self->userLogger->warn("CIBA: user $user refused by the RP rule");
         return $self->_cibaError( $req, 'access_denied', 403 );
     }
 
-    unless ( $self->_checkCibaAuthnLevel( $req, $rp, $user_info ) ) {
+    unless (
+        $self->_checkCibaAuthnLevel( $req, $rp, $user_info, $acr_values ) )
+    {
         $self->userLogger->warn(
 "CIBA: authentication level of the external channel is too low for RP $rp"
         );
@@ -246,7 +256,7 @@ sub backchannelAuthentication {
         return $self->_cibaError( $req, 'server_error', 500 );
     }
 
-    $self->logger->debug("CIBA session created: $auth_req_id");
+    $self->logger->debug("CIBA session created for user $user (RP $rp)");
 
     # Call external authentication channel to notify user
     my $notified = $self->_notifyAuthenticationDevice(
@@ -340,6 +350,7 @@ sub _backchannelAuthenticationAuthImpl {
 
     my $scope      = $req->param('scope') || '';
     my $login_hint = $req->param('login_hint');
+    my $acr_values = $req->param('acr_values');
 
     unless ( $self->_hasOpenidScope($scope) ) {
         return $self->_cibaError( $req, 'invalid_scope', 400 );
@@ -361,14 +372,22 @@ sub _backchannelAuthenticationAuthImpl {
             'not the same user' );
     }
 
-    # The RP rule is evaluated on the authenticated session before any token
+    # The rules are evaluated on the authenticated session before any token
     # is minted, as on /oauth2/authorize.
+    unless ( $self->_checkIssuerRule( $req, $req->userData ) ) {
+        $self->userLogger->warn(
+            "CIBA: user $user refused by the OIDC service rule");
+        return $self->_cibaError( $req, 'access_denied', 403 );
+    }
+
     unless ( $self->_checkCibaRule( $req, $rp, $req->userData ) ) {
         $self->userLogger->warn("CIBA: user $user refused by the RP rule");
         return $self->_cibaError( $req, 'access_denied', 403 );
     }
 
-    unless ( $self->_checkCibaAuthnLevel( $req, $rp, $req->userData ) ) {
+    unless (
+        $self->_checkCibaAuthnLevel( $req, $rp, $req->userData, $acr_values ) )
+    {
         $self->userLogger->warn(
 "CIBA: authentication level of user $user is too low for RP $rp"
         );
@@ -477,8 +496,8 @@ sub authenticationCallback {
     my $body;
     eval { $body = decode_json( $req->content ); };
     if ( $@ or ref $body ne 'HASH' ) {
-        $self->logger->error('CIBA callback: Invalid JSON body: '
-              . ( $@ || 'not an object' ) );
+        # Do not log $@: it quotes the body, which carries the auth_req_id
+        $self->logger->error('CIBA callback: Invalid JSON body');
         return $self->p->sendJSONresponse(
             $req,
             { error => 'invalid_request', error_description => 'Invalid JSON' },
@@ -514,8 +533,8 @@ sub authenticationCallback {
     # Retrieve CIBA session
     my $cibaSession = $self->_getCibaSession($auth_req_id);
     unless ($cibaSession) {
-        $self->logger->error(
-            "CIBA callback: Session not found for $auth_req_id");
+        $self->logger->error( 'CIBA callback: Session not found for request '
+              . $self->_idDigest($auth_req_id) );
         return $self->p->sendJSONresponse(
             $req,
             { error => 'invalid_auth_req_id' },
@@ -624,7 +643,9 @@ sub handleCibaGrant {
     # Retrieve CIBA session
     my $cibaSession = $self->_getCibaSession($auth_req_id);
     unless ($cibaSession) {
-        $self->logger->error("CIBA grant: Session not found for $auth_req_id");
+        $self->logger->error( "CIBA grant: Session not found for RP $rp,"
+              . ' request '
+              . $self->_idDigest($auth_req_id) );
         $req->response(
             $self->oidc->sendOIDCError( $req, 'invalid_grant', 400 ) );
         return PE_SENDRESPONSE;
@@ -712,8 +733,18 @@ sub handleCibaGrant {
         my $client_id =
           $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsClientID};
 
-        # Re-evaluate the RP rule at issuance: the configuration could have
+        # Re-evaluate the rules at issuance: the configuration could have
         # changed between the request and the approval.
+        unless ( $self->_checkIssuerRule( $req, $sessionInfo ) ) {
+            $self->userLogger->warn(
+                'CIBA grant: user refused by the OIDC service rule');
+            $self->_deleteCibaSession($auth_req_id);
+            $session->remove;
+            $req->response(
+                $self->oidc->sendOIDCError( $req, 'access_denied', 400 ) );
+            return PE_SENDRESPONSE;
+        }
+
         unless ( $self->_checkCibaRule( $req, $rp, $sessionInfo ) ) {
             $self->userLogger->warn('CIBA grant: user refused by the RP rule');
             $self->_deleteCibaSession($auth_req_id);
@@ -723,8 +754,14 @@ sub handleCibaGrant {
             return PE_SENDRESPONSE;
         }
 
-        # Same for the authentication level required by the RP
-        unless ( $self->_checkCibaAuthnLevel( $req, $rp, $sessionInfo ) ) {
+        # Same for the authentication level, with the acr_values of the
+        # backchannel request (not those of this token request)
+        unless (
+            $self->_checkCibaAuthnLevel(
+                $req, $rp, $sessionInfo, $cibaSession->{acr_values}
+            )
+          )
+        {
             $self->userLogger->warn(
 "CIBA grant: authentication level is too low for RP $rp"
             );
@@ -867,6 +904,22 @@ sub _hasOpenidScope {
     return scalar grep { $_ eq 'openid' } split /\s+/, $scope;
 }
 
+# Short digest to correlate log lines without disclosing an auth_req_id
+sub _idDigest {
+    my ( $self, $id ) = @_;
+    return substr( sha256_hex( encode( 'UTF-8', $id ) ), 0, 16 );
+}
+
+# Evaluate the issuer-wide rule (issuerDBOpenIDConnectRule), as core does
+# before serving an authorization request. No compiled rule means refusal.
+sub _checkIssuerRule {
+    my ( $self, $req, $data ) = @_;
+    my $rule = $self->oidc->rule or return 0;
+    return $rule->( $req, { %{ $data || {} }, _oidc_grant_type => 'ciba' } )
+      ? 1
+      : 0;
+}
+
 # Evaluate the per-RP access rule once the user is known. Core does this on
 # the authorization endpoint and the other grants; CIBA never did.
 sub _checkCibaRule {
@@ -878,12 +931,25 @@ sub _checkCibaRule {
 }
 
 # Compare the authentication level with the one required by the RP, as core
-# does on the authorization endpoint.
+# does on the authorization endpoint. acr_values can only raise it.
 sub _checkCibaAuthnLevel {
-    my ( $self, $req, $rp, $data ) = @_;
-    my $rule = $self->oidc->rpLevelRules->{$rp} or return 1;
-    return ( $data->{authenticationLevel} || 0 ) >=
-      ( $rule->( $req, $data ) || 0 ) ? 1 : 0;
+    my ( $self, $req, $rp, $data, $acr_values ) = @_;
+    my $rule      = $self->oidc->rpLevelRules->{$rp};
+    my $required  = $rule ? ( $rule->( $req, $data ) || 0 ) : 0;
+    my $requested = $self->_requestedAuthnLevel($acr_values);
+    $required = $requested if $requested > $required;
+    return ( $data->{authenticationLevel} || 0 ) >= $required ? 1 : 0;
+}
+
+# Level of the first known value of acr_values, 0 if none.
+# Not core's _get_authn_level_from_acr_values(): 2.23 and 2.24 signatures differ.
+sub _requestedAuthnLevel {
+    my ( $self, $acr_values ) = @_;
+    for my $acr ( split /\s+/, $acr_values // '' ) {
+        my $level = $self->conf->{oidcServiceMetaDataAuthnContext}->{$acr};
+        return $level if $level;
+    }
+    return 0;
 }
 
 # Level an authentication through the external channel is worth. Only the
@@ -1089,6 +1155,9 @@ sub _createCibaSession {
 sub _getCibaSession {
     my ( $self, $auth_req_id ) = @_;
 
+    # Client input: core dies when hashing wide characters, ids are ASCII
+    return undef if $auth_req_id =~ /[^\x00-\x7f]/;
+
     my $session = $self->oidc->getOpenIDConnectSession( $auth_req_id, 'ciba' );
     return undef unless $session;
 
@@ -1226,7 +1295,7 @@ sub _createUserSessionForCiba {
         return undef;
     }
 
-    $self->logger->debug( 'CIBA: Created user session ' . $session->id );
+    $self->logger->debug("CIBA: Created user session for $user (RP $rp)");
     return $session->id;
 }
 

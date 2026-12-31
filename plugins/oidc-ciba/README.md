@@ -90,7 +90,9 @@ the current time.
 
 The per-RP access rule (`oidcRPMetaDataOptionsRule`) is evaluated once the
 user is known, and again when the tokens are issued, with
-`_oidc_grant_type => 'ciba'`. The requested scope goes through `getScope`, so
+`_oidc_grant_type => 'ciba'`. The issuer-wide rule
+(`issuerDBOpenIDConnectRule`) is evaluated at the same moments, just before.
+The requested scope goes through `getScope`, so
 `oidcRPMetaDataScopeRules`, `oidcServiceAllowOnlyDeclaredScopes` and the
 `oidcResolveScope` hooks apply. Public clients
 (`oidcRPMetaDataOptionsPublic`) are refused on both backchannel routes.
@@ -104,6 +106,12 @@ before the device is notified and again when the tokens are issued. It is also
 the `$authenticationLevel` seen by the access rule and the scope rules, and sets
 the `acr` of the ID token. Unset, it is `0`: any RP requiring a level refuses the external
 channel.
+
+`acr_values` can raise the required level, never lower it: the first value
+known in `oidcServiceMetaDataAuthnContext` gives the requested level (unknown
+values are ignored), and the higher of this and the RP level applies, even if
+the RP requires none. On the external channel, the value of the backchannel
+request is kept and checked again when the tokens are issued.
 
 The level is recorded when the user approves: lowering the parameter afterwards
 does not affect that request, raising the level the RP requires does. Macros and

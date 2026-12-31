@@ -20,6 +20,13 @@
   approval and to the external channel, whose level is declared in the new
   `oidcServiceCibaAuthnLevel`. **Check
   [UPGRADING.md](UPGRADING.md#unreleased) before deploying.**
+- **`acr_values` enforced**: a mapped value raises the required level, on both
+  paths and again at issuance; it never lowers it (#282).
+- **Issuer-wide rule applied**: `issuerDBOpenIDConnectRule` is evaluated on
+  both paths and again at issuance, as on `/oauth2/authorize`.
+- **Logs**: SSO session ids and `auth_req_id` are no longer written in
+  cleartext by the plugin (#283). An `auth_req_id` with non-ASCII characters
+  is now reported as unknown instead of failing with a server error.
 
 ## v0.7.5 - 2026-12-05
 
