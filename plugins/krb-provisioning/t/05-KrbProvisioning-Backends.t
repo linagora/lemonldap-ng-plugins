@@ -47,16 +47,6 @@ $dbh->do("INSERT INTO partner VALUES ('john', 'other-pwd', 'jdoe', '')");
     };
 }
 
-my %choice = (
-    authentication    => 'Choice',
-    passwordDB        => 'Choice',
-    authChoiceParam   => 'test',
-    authChoiceModules => {
-        main    => 'DBI;DBI;DBI;;;{"dbiAuthTable":"main"}',
-        partner => 'DBI;DBI;DBI;;;{"dbiAuthTable":"partner"}',
-        cmb     => 'Combination;Combination;Combination',
-    },
-);
 my %combination = (
     authentication => 'Combination',
     passwordDB     => 'Combination',
@@ -74,8 +64,23 @@ my %combination = (
         },
     },
 );
+my %choice = (
+    %combination,
+    authentication    => 'Choice',
+    passwordDB        => 'Choice',
+    authChoiceParam   => 'test',
+    authChoiceModules => {
+        main    => 'DBI;DBI;DBI;;;{"dbiAuthTable":"main"}',
+        partner => 'DBI;DBI;DBI;;;{"dbiAuthTable":"partner"}',
+        cmb     => 'Combination;Combination;Combination',
+    },
+);
 
 my $op;
+
+# Since LLNG 3.0, the Choice modules no longer exist: a single service holds
+# the modules of each choice, and Combination cannot contain Choice
+my $isLlng3 = !eval { require Lemonldap::NG::Portal::Auth::Choice; 1 };
 
 sub portal {
     my (%ini) = @_;
@@ -123,7 +128,10 @@ sub portal {
     *Lemonldap::NG::Portal::Auth::DBI::authenticate = sub {
         my ( $self, $req ) = @_;
         return $orig->(@_) if $req->data->{password};
-        return $self->p->{_passwordDB}->_modifyPassword( $req, 1 ) || PE_DONE;
+        my $db = $self->p->_passwordDB;
+        $db = $db->password_modules->{ $req->data->{_authChoice} }
+          if $db->can('password_modules');
+        return $db->_modifyPassword( $req, 1 ) || PE_DONE;
       }
       unless $main::patched++;
     return $op;
@@ -360,7 +368,9 @@ foreach my $list ( 'Main', 'Main Partner' ) {
 # ===========================================================================
 # 4. A Combination in a choice, and Choice in a Combination: both names count
 # ===========================================================================
-foreach my $case ( [ {}, 'cmb' ], [ { combination => '[Ch]' }, 'Ch' ], ) {
+foreach my $case ( [ {}, 'cmb' ],
+    ( $isLlng3 ? () : [ { combination => '[Ch]' }, 'Ch' ] ) )
+{
     my ( $ini, $outer ) = @$case;
     my $inChoice = $outer eq 'cmb';
     my $inner    = $inChoice ? 'Main' : 'main';
@@ -397,7 +407,7 @@ foreach my $case ( [ {}, 'cmb' ], [ { combination => '[Ch]' }, 'Ch' ], ) {
 
 # With Choice in a Combination, the password module follows the choice of the
 # request instead of the one of the session: nothing is provisioned then
-{
+unless ($isLlng3) {
     my %conf = (
         %combination,
         combination             => '[Ch]',
@@ -572,7 +582,12 @@ foreach my $case (
         slaveUserHeader         => 'My-Test',
         restSessionServer       => 1,
     );
-    my $secret = $op->p->conf->{cipher}->encrypt(time);
+
+    # LLNG >= 2.24 wants a suffix
+    my $rest =
+      $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::RESTServer'};
+    my ($secret) = grep { $rest->_checkSecret($_) }
+      map { $op->p->conf->{cipher}->encrypt($_) } time, time . ' REST';
     $secret =~ s/([^\w])/sprintf('%%%02X', ord $1)/ge;
     my $res = post(
         "user=jdoe&password=$pwd&test=$choice&secret=$secret", undef,
@@ -589,23 +604,46 @@ foreach my $case (
     provisioned( "REST, $choice, password $pwd", @expected );
 }
 
+my $plugin =
+  $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::KrbProvisioning'};
+
+sub request {
+    my (%args) = @_;
+    return bless {%args}, 'Lemonldap::NG::Portal::Main::Request';
+}
+
+# With LLNG 3, the modules are the ones of the choice kept in data
+if ($isLlng3) {
+    foreach my $case (
+        [ 'main',  'main',  1 ],
+        [ 'slave', 'main',  0 ],
+        [ 'main',  'slave', 0 ],
+        [ undef,   'main',  0 ],
+        [ '',      '',      0 ],
+      )
+    {
+        my ( $used, $recorded, $expected ) = @$case;
+        my $req = request( data => { _authChoice => $used } );
+        is( $plugin->_choiceUsed( $req, $recorded ) ? 1 : 0,
+            $expected,
+            'Choice used: ' . ( $used // 'none' ) . ", recorded: '$recorded'" );
+        count(1);
+    }
+}
+
 # Lib::Choice keeps the first module even if it records another name after
-{
-    my $plugin =
-      $op->p->loadedModules->{
-        'Lemonldap::NG::Portal::Plugins::KrbProvisioning'};
+else {
     my ( $auth, $user ) = map {
         $op->p->loadedModules->{"Lemonldap::NG::Portal::${_}::Choice"}->modules
     } qw(Auth UserDB);
     my $used = sub {
         my ( $first, $second ) = @_;
-        my $req = bless {
+        my $req = request(
             data => {
                 enabledMods0 => [ $auth->{$first} ],
                 enabledMods1 => [ $user->{$second} ]
             }
-          },
-          'Lemonldap::NG::Portal::Main::Request';
+        );
         return $plugin->_choiceUsed( $req, 'main' ) ? 1 : 0;
     };
     is( $used->(qw(main main)),  1, 'Both modules of the choice' );
@@ -622,9 +660,80 @@ portal( authentication => 'DBI', krbProvisioningBackends => 'other' );
 signIn( 'john', 'john-pwd', undef, 'Single backend' );
 provisioned( 'Single backend', 'jsmith@EXAMPLE.COM john-pwd' );
 
+# Choices declared but not selected: LLNG 2 ignores them, LLNG 3 uses them
+foreach my $list ( '', 'main' ) {
+    my $n = "Choices not selected, list '$list'";
+    resetPasswords();
+    portal(
+        %choice,
+        authentication          => 'DBI',
+        userDB                  => 'DBI',
+        passwordDB              => 'DBI',
+        krbProvisioningBackends => $list
+    );
+    is(
+        scalar( grep { /^\[error\].*krbProvisioningBackends/ } @LOGS ),
+        $isLlng3 && !$list ? 1 : 0,
+        "$n: errors at init"
+    );
+    count(1);
+    my $id = signIn( 'jdoe', 'main-pwd', 'main', $n );
+    provisioned( "$n, main",
+        $isLlng3 && !$list ? () : 'jdoe@EXAMPLE.COM main-pwd' );
+    change( 'main-2', "$n, main tab", id => $id );
+    provisioned( "$n, main tab", $isLlng3 ? () : 'jdoe@EXAMPLE.COM main-2' );
+
+    if ($isLlng3) {
+        signIn( 'jdoe', 'partner-pwd', 'partner', $n );
+        provisioned("$n, partner");
+    }
+}
+
+# If the modules of the request cannot be found, nothing is provisioned
+{
+    resetPasswords();
+    portal( authentication => 'DBI' );
+    $plugin =
+      $op->p->loadedModules->{
+        'Lemonldap::NG::Portal::Plugins::KrbProvisioning'};
+    my $attempt = sub {
+        my ( $name, $expected ) = @_;
+        my $req = request(
+            user        => 'jdoe',
+            authResult  => 0,
+            sessionInfo => {},
+            data        => {
+                password    => 'pwd',
+                _authChoice => 'Default',
+                dbientry    => { uid => 'jdoe' }
+            },
+        );
+        delete $req->data->{_authChoice} if $name =~ /no choice/;
+        @CALLS = @LOGS = ();
+        $plugin->provision($req);
+        provisioned( $name, $expected ? 'jdoe@EXAMPLE.COM pwd' : () );
+        ok( $expected || !$req->data->{_krbSignIn}, "$name: no name to keep" );
+        is(
+            scalar( grep { /unable to find the \w+ module/ } @LOGS ),
+            $expected ? 0 : 1,
+            "$name: warnings"
+        );
+        count(2);
+    };
+    $attempt->( 'Known modules', 1 );
+    $attempt->('LLNG 3, no choice') if $isLlng3;
+    foreach my $type (qw(_authentication _userDB)) {
+        no warnings 'redefine';
+        no strict 'refs';
+        local *{"Lemonldap::NG::Portal::Main::$type"} =
+          sub { bless {}, 'UnknownModule' };
+        $attempt->("$type: unknown structure");
+    }
+}
+
 # A choice only for the password module: the backend may not be the user's one
 portal( %choice, authentication => 'DBI' );
-my $id = signIn( 'jdoe', 'main-pwd', undef, 'Password module: Choice' );
+my $id = signIn( 'jdoe', 'main-pwd', 'main', 'Password module: Choice' );
 @CALLS = ();
 $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::KrbProvisioning'}
   ->provisionAfterChange(

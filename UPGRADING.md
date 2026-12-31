@@ -35,7 +35,8 @@ the subset that requires a decision.
   backend, except that a change forced at login is taken into account when the
   user signs in just after.
 - **krb-provisioning**: a custom authentication module must extend
-  `Auth::_WebForm` to provision. The `Remote` module no longer does.
+  `Auth::_WebForm` to provision, and a custom user module `Main::UserDB`. The
+  `Remote` authentication module no longer provisions.
 - **krb-provisioning**: an empty `krbPrincipalAttribute` now means `uid`, no
   longer the login. It is the name of a session variable, with the same case,
   which must be in `exportedVars` or `ldapExportedVars` (`dbiExportedVars` for

@@ -155,6 +155,9 @@ never provision.
   and for user data: `A`, `B` and `C` for `[A and B, C]`.
 - When a choice is a `Combination`, or a module of a `Combination` is `Choice`,
   list both the outer and the inner name.
+- LemonLDAP::NG 3.0 uses the choices as soon as `authChoiceModules` is not
+  empty, whatever `authentication` is: list their names there too, or remove the
+  choices that are no longer used.
 
 **With several backends, only a password login provisions.** After a password
 change on the portal, LemonLDAP::NG does not tell for sure which backend the

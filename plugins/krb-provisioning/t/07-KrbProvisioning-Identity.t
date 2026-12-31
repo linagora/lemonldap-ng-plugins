@@ -141,10 +141,10 @@ sub provisioned {
     provisioned("$n, session with another name");
 
     # Another user signs in with the cookie of the first one
-    my $token =
-      $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::Upgrade'}
-      ->ott->createToken;
-    my $res = post( "confirm=1&upgrading=$token&user=rtyler&password=rtyler",
+    my $ott =
+      $op->p->loadedModules->{'Lemonldap::NG::Portal::Plugins::Upgrade'}->ott;
+    my $token = $ott->can('createToken') ? $ott->createToken : $ott->storeState;
+    my $res   = post( "confirm=1&upgrading=$token&user=rtyler&password=rtyler",
         $id, path => '/renewsession' );
     provisioned( '/renewsession', 'rtyler@EXAMPLE.COM rtyler' );
     change( getCookies($res)->{lemonldap} );

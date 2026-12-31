@@ -164,7 +164,12 @@ sub init {
 sub provision {
     my ( $self, $req ) = @_;
     my $res = $req->authResult;
-    my $ok  = defined $res && $res == PE_OK && !$self->_proxySpoofs($req);
+    my $ok =
+         defined $res
+      && $res == PE_OK
+      && $self->_module( $req, 'auth' )
+      && $self->_module( $req, 'user' )
+      && !$self->_proxySpoofs($req);
 
     # Tell recordLogin() that it runs for the user who has just signed in
     $req->data->{_krbSignIn} = 1 if $ok && !$self->backends;
@@ -274,9 +279,44 @@ sub _isSignedIn {
 
 # BACKEND SELECTION
 
+# Since LLNG 3.0, a single service replaces the modules returned by
+# _authentication() and _userDB(), and the Choice modules. It holds the modules
+# of each choice.
+sub _isService {
+    my ($self) = @_;
+    my $auth   = $self->p && $self->p->_authentication;
+    return $auth && $auth->can('auth_modules');
+}
+
+# This service uses the choices as soon as they are declared
+sub _isServiceWithChoices {
+    my ($self) = @_;
+    return $self->_isService && %{ $self->conf->{authChoiceModules} || {} };
+}
+
+# Module in charge of the authentication ("auth") or of the user data ("user")
+# in this request. With LLNG 2, it may be Choice.
+sub _module {
+    my ( $self, $req, $type ) = @_;
+    my $mod = $type eq 'auth' ? $self->p->_authentication : $self->p->_userDB;
+    if ( $self->_isService ) {
+        my $list   = $type eq 'auth' ? 'auth_modules' : 'userdb_modules';
+        my $choice = $req->data->{_authChoice} // '';
+        $mod = $mod && $mod->can($list) ? $mod->$list->{$choice} : undef;
+    }
+    return $mod
+      if $mod
+      and grep { $mod->isa("Lemonldap::NG::Portal::$_") }
+      qw(Main::Auth Main::UserDB Lib::Choice);
+    $self->logger->warn( "KrbProvisioning: unable to find the $type module of "
+          . 'this request, skipping provisioning' );
+    return undef;
+}
+
 # True if one of these parameters is set to Choice or Combination
 sub _isMultiple {
     my ( $self, @keys ) = @_;
+    return 1 if $self->_isServiceWithChoices;
     return
       grep { ( $self->conf->{$_} // '' ) =~ /^(?:Choice|Combination)$/ } @keys;
 }
@@ -300,7 +340,7 @@ sub _proxySpoofs {
         (        $_->isa('Lemonldap::NG::Portal::Auth::Proxy')
               || $_->isa('Lemonldap::NG::Portal::UserDB::Proxy') )
           && $_->conf->{$opt}
-      } grep { $_ } $self->p->_authentication, $self->p->_userDB,
+      } grep { $_ } ( map { $self->_module( $req, $_ ) } qw(auth user) ),
       map { @{ $req->data->{$_} || [] } } qw(enabledMods0 enabledMods1);
     foreach ( map { $self->_combNames( $info->{$_} ) } qw(_auth _userDB) ) {
         my $def = ( $conf->{combModules} || {} )->{$_} or next;
@@ -318,7 +358,7 @@ sub _proxySpoofs {
 sub _passwordVerifiers {
     my ( $self, $req ) = @_;
     my $ns   = 'Lemonldap::NG::Portal::Auth';
-    my @mods = ( $self->p->_authentication );
+    my @mods = ( $self->_module( $req, 'auth' ) );
     my @verifiers;
     while (@mods) {
         my $mod = shift @mods or next;
@@ -389,6 +429,7 @@ sub _backendAllowed {
 
     my $info  = $req->{sessionInfo} || {};
     my @types = grep { defined } @{ $self->conf }{qw(authentication userDB)};
+    push @types, 'Choice' if $self->_isServiceWithChoices;
     my %done;
     while ( defined( my $type = shift @types ) ) {
         next unless $type =~ /^(?:Choice|Combination)$/;
@@ -421,9 +462,12 @@ sub _backendAllowed {
 }
 
 # Lib::Choice records the name each time it is called, but keeps the module of
-# the first call: check that the modules really used are those of $choice.
+# the first call: check that the modules really used are those of $choice. Since
+# LLNG 3.0, the modules are always those of the name kept in data.
 sub _choiceUsed {
     my ( $self, $req, $choice ) = @_;
+    return length $choice && ( $req->data->{_authChoice} // '' ) eq $choice
+      if $self->_isService;
     my $used = 0;
     my @kind = qw(Auth UserDB);
     foreach my $i ( 0, 1 ) {
@@ -479,6 +523,7 @@ sub _scalarAttr {
 # UserDB on a copy, then drop the copy.
 sub _loginFromEntry {
     my ( $self, $req ) = @_;
+    my $db   = $self->_module( $req, 'user' ) or return undef;
     my $data = $req->data;
     my $info = { %{ $req->{sessionInfo} || {} } };
     delete $info->{ $self->_attr };
@@ -492,7 +537,7 @@ sub _loginFromEntry {
           { %$data, dataKeep => { %{ $data->{dataKeep} || {} } } };
         local $req->{steps}    = $req->{steps};
         local $req->{continue} = 0;
-        my $res = $self->p->_userDB->setSessionInfo($req);
+        my $res = $db->setSessionInfo($req);
         $res == PE_OK && !$req->{continue};
     };
     $self->logger->debug("KrbProvisioning: unable to read the user entry: $@")

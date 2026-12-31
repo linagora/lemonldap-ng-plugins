@@ -65,7 +65,13 @@ count(1);
 # FakeReq mirrors what provision() reads from a real request.
 {
     no warnings 'redefine', 'once';
-    *FakeReq::data       = sub { $_[0]->{data} };
+    # LLNG 3 keeps there the name of the choice ("Default" without any choice)
+    *FakeReq::data       = sub {
+        $_[0]->{data}->{_authChoice} //= 'Default';
+        return $_[0]->{data};
+    };
+    *FakeReq::sessionInfo = sub { $_[0]->{sessionInfo} };
+    *FakeReq::user        = sub { $_[0]->{user} };
     *FakeReq::authResult = sub { PE_OK };
 }
 my $req = bless {
