@@ -3,7 +3,7 @@ package Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrant::Util;
 use strict;
 use Exporter qw(import);
 
-our @EXPORT_OK = qw(numeric_date ID_JAG_TYP RAR_SESSION_KEY);
+our @EXPORT_OK = qw(for_log numeric_date ID_JAG_TYP RAR_SESSION_KEY);
 
 # JOSE `typ` header of an ID-JAG (draft-ietf-oauth-identity-assertion-authz-grant)
 use constant ID_JAG_TYP => 'oauth-id-jag+jwt';
@@ -27,6 +27,13 @@ sub numeric_date {
     my $number = $value + 0;
     return undef unless $number - $number == 0;    # NaN or infinite
     return $number;
+}
+
+# A value received from outside must not be able to start a new log line
+sub for_log {
+    my $value = substr( $_[0] // '', 0, 128 );
+    $value =~ s/[^\x20-\x7e]/?/g;
+    return $value;
 }
 
 1;

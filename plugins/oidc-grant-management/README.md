@@ -41,7 +41,7 @@ The OP shows a delta consent ("add broker-789?"), the grant grows. Same id every
 
 #### 3. "Disconnect this app" in user-facing dashboards
 
-`Settings → Connected Apps → Acme Bank → Disconnect`. With plain OAuth, the operator either runs N revocation calls (one per outstanding refresh token) or relies on cookie-based session bookkeeping. With grant management the dashboard issues a single `DELETE /oauth2/grants/<id>` and is done — and the AS can then proactively iterate tokens to invalidate them on the next request (best-effort in v1; see Limitations).
+`Settings → Connected Apps → Acme Bank → Disconnect`. With plain OAuth, the operator either runs N revocation calls (one per outstanding refresh token) or relies on cookie-based session bookkeeping. With grant management the dashboard issues a single `DELETE /oauth2/grants/<id>` and is done: the tokens of this grant can no longer be used to get new ones (see [Revocation](#revocation)).
 
 #### 4. "Show me what these apps have access to"
 
@@ -60,7 +60,7 @@ A grant carries `created_at`, `last_used_at`, the cumulative scope set, the cumu
 | Need                                      | Refresh token                                                       | Grant                                                            |
 | ----------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | "What scopes did this user authorize?"    | Stored implicitly, not queryable                                    | First-class field                                                |
-| Revoke an authorization                   | Revoke the RT — but ATs issued from it stay valid until expiration  | Same caveat for v1 (see Limitations), but the intent is captured |
+| Revoke an authorization                   | Revoke the RT — but ATs issued from it stay valid until expiration  | One call for all the tokens (see [Revocation](#revocation))      |
 | Survive RT rotation                       | RT id changes on every rotation; the "authorization" loses identity | `grant_id` is stable                                             |
 | Two devices, same auth                    | Two unrelated RT chains; no shared identity                         | Optional: same `grant_id` across both, or two grants             |
 | Add/remove permissions mid-life           | Not possible — must re-authorize from scratch                       | `update` / `replace`                                             |
@@ -93,14 +93,15 @@ the values of the URL are ignored.
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `create`  | Mint a fresh grant. The new `grant_id` is returned in the token response. (Action is opt-in: an authorize call without `grant_management_action` does NOT create a grant — the FAPI draft has gone back and forth on whether `create` is implicit; this plugin requires it explicitly.) |
 | `update`  | Load the grant pointed at by the `grant_id` request parameter and **add** the requested scopes/details. Same `grant_id` is returned.                                                                                                                                                    |
-| `replace` | Load the grant and **replace** its scope set with the newly requested one. Same `grant_id` is returned.                                                                                                                                                                                 |
+| `replace` | Load the grant and **replace** its scope set and its `authorization_details` with the newly requested ones: without `authorization_details` in the request, the grant has none left. Same `grant_id` is returned. |
 
 ### 2. `grant_id` field
 
-Surfaces in three places:
+Surfaces in four places:
 
 - **Token response JSON** (always, when an action was provided);
 - **JWT access token claim** (`grant_id`);
+- **ID token claim** (`grant_id`), since an ID token can be exchanged too;
 - **Introspection response**.
 
 ### 3. RESTful endpoint
@@ -119,6 +120,22 @@ confidential client. A registered client secret and the JWS methods
 secret itself, so the older cores that ignore it for a public client are
 covered. A client cannot read or revoke a grant that doesn't belong to it
 (returns 403).
+
+### Revocation
+
+Once a grant is revoked or expired, on any node:
+
+- its authorization codes and refresh tokens are refused with `invalid_grant`;
+- its access tokens, ID tokens and refresh tokens are refused as
+  `subject_token` of a token exchange, whichever plugin handles it: internal
+  exchange, Native SSO (`device_secret` included), ID-JAG;
+- introspection reports its access tokens as inactive.
+
+Tokens obtained by an exchange stay in the grant of the subject token, even when
+they are issued to another client: they stop with it.
+
+A token exchange with repeated parameters, other than `audience` and
+`resource`, is refused with `invalid_request`.
 
 ## Installation
 
@@ -158,7 +175,18 @@ When at least one RP has Grant Management enabled, the plugin advertises:
 
 ## Limitations (v1)
 
-- **Token cascade revocation is best-effort.** `DELETE /oauth2/grants/{id}` removes the grant session, but already-issued access tokens stay valid until they expire. Operators wanting hard cascade can shorten access-token TTLs or pair this plugin with a custom userinfo/introspection hook that re-checks the grant. A hooked re-check feature can land in v2.
+- **Access tokens already issued still work where the plugin has no control.**
+  `/userinfo`, the handler, and the resource servers that verify JWTs
+  themselves accept them until they expire. Use introspection, or a short
+  access token lifetime.
+- **Tokens issued by a version that did not record the grant** cannot be linked
+  to it: ID tokens and opaque access tokens issued before the upgrade are not
+  covered by a revocation until they expire (except the access tokens obtained
+  with an offline refresh token, which leads to the grant). **Refresh tokens obtained by a
+  token exchange** before the upgrade are not either, and with rotation they
+  may be renewed without end: if a grant had to be revoked for security
+  reasons, delete these sessions.
+- **An ID-JAG already issued** is accepted by its recipient until it expires.
 - **`merge` action not supported.** RFC says it's optional and the semantics are ambiguous.
 - **Authorization code flow only.** `grant_management_action` is refused on
   the implicit and hybrid flows, where the plugin cannot apply it before the
@@ -173,11 +201,14 @@ When at least one RP has Grant Management enabled, the plugin advertises:
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | `oidcGotRequest`                    | Parse `grant_management_action` + `grant_id`, validate against the per-RP mode, stash on `$req->data`                 |
 | `oidcGenerateCode`                  | Materialize the grant (mint or update/replace) so its id is known before any AT is built; persist on the code session |
-| `oidcGotTokenRequest`               | At /token, restore grant context from the code or refresh session                                                     |
+| `oidcGotTokenRequest`               | At /token, refuse a code or a token whose grant is gone, else restore the grant context, token exchange included       |
 | `oidcGenerateRefreshToken`          | Carry the grant context onto refresh sessions (survives rotation)                                                     |
+| `oidcGotOnlineRefresh`, `oidcGotOfflineRefresh` | Same for the refresh tokens created by a token exchange before LLNG 2.24                                  |
+| `oidcGenerateAccessTokenSession`    | Record the grant on the access token session, opaque tokens included (LLNG 2.24)                                     |
+| `oidcGenerateIDToken`               | Add the `grant_id` claim to the ID token                                                                              |
 | `oidcGenerateAccessToken`           | Add `grant_id` claim to JWT AT and patch the AT session for introspection, only for a grant materialized for this request |
-| `oidcGenerateTokenResponse`         | Echo `grant_id` in the JSON token response                                                                            |
-| `oidcGenerateIntrospectionResponse` | Surface `grant_id` in introspection                                                                                   |
+| `oidcGenerateTokenResponse`         | Echo `grant_id` in the JSON token response, and record the grant on the `device_secret`                               |
+| `oidcGenerateIntrospectionResponse` | Surface `grant_id` in introspection, or answer inactive if the grant is gone                                          |
 | `oidcGenerateMetadata`              | Advertise `grant_management_endpoint` + `_actions_supported`                                                          |
 
 The RESTful endpoint is registered in `init()` via `addUnauthRoute` with the `:grant_id` path-capture syntax.
@@ -188,7 +219,7 @@ If `oidc-rar` is also loaded, the grant carries `authorization_details` alongsid
 
 - **`create`** — the grant is born with the request's `authorization_details`.
 - **`update`** — the new entries are unioned into the existing list, deduped by structural (JSON-canonical) equality. So a fintech adding a second account doesn't lose the first one.
-- **`replace`** — the existing list is replaced by the request's entries verbatim.
+- **`replace`** — the existing list is replaced by the request's entries verbatim, and removed when the request has none.
 
 GET on the grant returns the cumulative `authorization_details`.
 

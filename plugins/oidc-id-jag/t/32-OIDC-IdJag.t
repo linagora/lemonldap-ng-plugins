@@ -4,6 +4,7 @@ use strict;
 use utf8;
 use IO::String;
 use MIME::Base64;
+use URI::Escape qw(uri_escape);
 use Crypt::JWT qw(decode_jwt encode_jwt);
 use JSON;
 
@@ -522,6 +523,130 @@ subtest 'errors' => sub {
         ),
         'invalid_grant',
         'Badly signed ID token'
+    );
+};
+
+# Messages logged by $plugin during $code
+sub logsOf {
+    my ( $plugin, $code ) = @_;
+    my ( @logs, %saved );
+    no strict 'refs';
+    no warnings 'redefine';
+    foreach my $class ( map { ref $_ } $plugin->logger, $plugin->userLogger ) {
+        foreach my $level (qw(debug info notice warn error)) {
+            my $name = "${class}::$level";
+            next if exists $saved{$name};
+            $saved{$name} = $class->can($level);
+            *{$name} = sub {
+                push @logs, $_[1] if scalar(caller) eq ref $plugin;
+            };
+        }
+    }
+    my $res = eval { $code->() };
+    my $err = $@;
+    foreach ( keys %saved ) {
+        if ( $saved{$_} ) { *{$_} = $saved{$_} }
+
+        # The class has no such method, AUTOLOAD does it
+        else { undef *{$_} }
+    }
+    die $err if $err;
+    return ( $res, @logs );
+}
+
+# The value sent is "x\nforged": it must be logged, on a single line
+sub expectOneLine {
+    my ( $plugin, $name, $code ) = @_;
+    my ( $res, @logs ) = logsOf( $plugin, $code );
+    ok( ( grep { /x.forged/s } @logs ), "$name: value logged" );
+    ok( !( grep { /[\r\n]/ } @logs ), "$name: on one line" )
+      or diag explain \@logs;
+    return $res;
+}
+
+# Token exchange with a raw list of parameters, which may be repeated
+sub rawExchange {
+    my ( $client, @params ) = @_;
+    my @query;
+    while ( my ( $k, $v ) = splice( @params, 0, 2 ) ) {
+        push @query, "$k=" . uri_escape($v);
+    }
+    my $query = join '&', @query;
+    return $op->_post(
+        '/oauth2/token',
+        IO::String->new($query),
+        accept => 'application/json',
+        length => length($query),
+        custom => {
+            HTTP_AUTHORIZATION => 'Basic '
+              . encode_base64( "$client:$client", '' ),
+        },
+    );
+}
+
+subtest 'request parameters' => sub {
+    my $TX = 'urn:ietf:params:oauth:grant-type:token-exchange';
+
+    # Before 2.24, the core copies the repeated values into the new token, and
+    # its scope bounds the ID-JAG
+    expectError(
+        rawExchange(
+            'rpid',
+            grant_type    => 'x',
+            grant_type    => 'scope',
+            grant_type    => 'openid admin',
+            grant_type    => 'x',
+            grant_type    => $TX,
+            subject_token => $access_token,
+        ),
+        'invalid_request',
+        'Repeated grant_type'
+    );
+
+    my $res = getIdJag( client_id => 'rpid3' );
+    if ( $res->[0] == 200 ) {
+        my $claims = expectJWT( expectJSON($res)->{access_token} );
+        is( $claims->{client_id}, 'rpid',
+            'The assertion names the authenticated client' );
+    }
+    else {
+        pass('The core refuses the client_id of another client');
+    }
+
+    my @idJag = (
+        grant_type           => $TX,
+        subject_token        => $access_token,
+        subject_token_type   => 'urn:ietf:params:oauth:token-type:access_token',
+        requested_token_type => $ID_JAG,
+        audience             => $AUDIENCE,
+    );
+    is( rawExchange( 'rpid', @idJag )->[0], 200, 'No scope requested' );
+    expectError( rawExchange( 'rpid', @idJag, scope => $_ ),
+        'invalid_scope', "scope=$_" )
+      foreach ( '0', 'admin' );
+};
+
+subtest 'log lines cannot be forged' => sub {
+    my $plugin = $op->p->loadedModules->{
+        'Lemonldap::NG::Portal::Plugins::OIDCIdentityAssertionGrant'};
+    my $jwt = join '.',
+      map { encode_base64( $_, '' ) =~ tr{+/=}{-_}dr }
+      '{"alg":"x\\nforged"}', '{}', 'sig';
+    expectOneLine( $plugin, @$_ ) foreach (
+        [ audience => sub { getIdJag( audience => "x\nforged" ) } ],
+        [
+            subject_token_type =>
+              sub { getIdJag( subject_token_type => "x\nforged" ) }
+        ],
+        [
+            'alg of the ID token' => sub {
+                getIdJag(
+                    subject_token      => $jwt,
+                    subject_token_type =>
+                      'urn:ietf:params:oauth:token-type:id_token',
+                );
+            }
+        ],
     );
 };
 

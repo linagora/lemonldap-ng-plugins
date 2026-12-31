@@ -577,6 +577,54 @@ subtest "A refused RAR detail is not recorded in the grant" => sub {
         ["10.00"],
         "The refused detail is not recorded in the grant"
     );
+
+    # `update` without authorization_details keeps them, `replace` drops them
+    for ( [ update => 1 ], [ replace => 0 ] ) {
+        my ( $action, $kept ) = @$_;
+        $code = codeAuthorize(
+            $op_gr, $id_gr,
+            {
+                response_type           => "code",
+                scope                   => "openid",
+                client_id               => "rpid_rar",
+                state                   => "rar-$action",
+                redirect_uri            => "http://client.com/",
+                grant_management_action => $action,
+                grant_id                => $grant_id,
+            }
+        );
+        $json = expectJSON( gm_get( $op_gr, "rpid_rar", $grant_id ) );
+        is( scalar @{ $json->{authorization_details} || [] },
+            $kept, "Details after $action without authorization_details" );
+    }
+    ok( !exists $json->{authorization_details}, "... the field is absent" );
+
+    # Non-ASCII details come back as they were, and are not added twice
+    my $note = "\x{263a}\x{e9}";
+    for my $action (qw(replace update)) {
+        codeAuthorize(
+            $op_gr, $id_gr,
+            {
+                response_type           => "code",
+                scope                   => "openid",
+                client_id               => "rpid_rar",
+                state                   => "rar-utf8",
+                redirect_uri            => "http://client.com/",
+                grant_management_action => $action,
+                grant_id                => $grant_id,
+                authorization_details   => JSON->new->ascii->encode( [ {
+                    type             => "payment_initiation",
+                    instructedAmount => { currency => "EUR", amount => "1" },
+                    note             => $note,
+                } ] ),
+            }
+        );
+        my $res = gm_get( $op_gr, "rpid_rar", $grant_id );
+        my $got =
+          JSON->new->utf8->decode( $res->[2]->[0] )->{authorization_details};
+        is( scalar @{ $got || [] }, 1, "$action: one detail" );
+        ok( ( $got->[0]->{note} // '' ) eq $note, "$action: same characters" );
+    }
 };
 
 subtest "PAR: the pushed action is applied whatever the plugin order" => sub {
