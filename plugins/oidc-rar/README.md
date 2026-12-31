@@ -149,7 +149,8 @@ yield the intended characters, and invalid UTF-8 is refused. Details stay
 characters in the token response, introspection and session backends, and
 are encoded as UTF-8 bytes only in the JWT payload. On LLNG <= 2.23.2 the
 plugin also enables UTF-8 on the core JSON encoder, so non-ASCII details do
-not trigger `Wide character in subroutine entry`.
+not trigger `Wide character in subroutine entry`. In the sessions, non-ASCII
+details are stored as ASCII JSON, which no backend can alter.
 
 ## Limitations & known gaps (v1)
 
@@ -172,10 +173,16 @@ not trigger `Wide character in subroutine entry`.
 
 ## Combining with PAR (RFC 9126)
 
-Since this PR also patches `oidc-par`, `authorization_details` is forwarded
-correctly through pushed authorization requests. Push it on `/oauth2/par`
-along with the other parameters; the resulting `request_uri` carries it to
-`/oauth2/authorize` transparently.
+Push `authorization_details` on `/oauth2/par` along with the other parameters;
+the resulting `request_uri` carries it to `/oauth2/authorize`. A value added to
+the URL is then ignored.
+
+## Combining with request objects (RFC 9101)
+
+When the client sends a `request` object or a `request_uri`,
+`authorization_details` is read from this object only, as a JSON array or as a
+string, and a value in the URL is ignored. This works with or without
+[`oidc-jar`](../oidc-jar/).
 
 ## See also
 

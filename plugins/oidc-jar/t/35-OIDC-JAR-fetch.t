@@ -168,8 +168,10 @@ my $op = op();
 my $jwt =
   $op->p->loadedModules->{'Lemonldap::NG::Portal::Issuer::OpenIDConnect'}
   ->createJWT( {
-        client_id    => 'rpid',
-        redirect_uri => 'http://redirect.uri/',
+        client_id     => 'rpid',
+        response_type => 'code',
+        scope         => 'openid',
+        redirect_uri  => 'http://redirect.uri/',
     },
     'HS256', 'rp'
   );

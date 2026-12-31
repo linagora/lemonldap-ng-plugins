@@ -75,6 +75,53 @@ sub init {
 # ---------------------------------------------------------------------------
 # Hooks on /oauth2/authorize
 
+# Parameters of the request, when the URL must not be read: once the client
+# pushed (RFC 9126 section 4) or signed (RFC 9101 section 6.3) its request, only
+# those values count. Returns undef for a plain request.
+sub _protectedParameters {
+    my ( $self, $req, $oidc_request ) = @_;
+    my $loaded = $self->p->loadedModules;
+    my $uri    = $oidc_request->{request_uri} // '';
+
+    # oidc-par and oidc-jar call this plugin back once the request is known,
+    # whatever the plugin order.
+    return { _pending => 1 }
+      if $uri =~ /\Aurn:ietf:params:oauth:request_uri:/
+      and $loaded->{'Lemonldap::NG::Portal::Plugins::OIDCPushedAuthRequest'};
+    if ( $uri or $oidc_request->{request} ) {
+        return $oidc_request if $oidc_request->{_requestObjectApplied};
+        return { _pending => 1 }
+          if $loaded->{'Lemonldap::NG::Portal::Plugins::OIDCJar'}
+          and !$oidc_request->{_jarRequestProcessed};
+        return $self->_readRequestObject($oidc_request);
+    }
+    return $oidc_request->{_parResolved} ? $oidc_request : undef;
+}
+
+# Without oidc-jar, the core only reads the request object after the
+# oidcGotRequest hook. Read it now, with the same checks. An unusable object
+# gives no parameter: the core refuses the request.
+sub _readRequestObject {
+    my ( $self, $oidc_request ) = @_;
+    my $rp = $self->oidc->getRP( $oidc_request->{client_id} // '' )
+      or return {};
+
+    # Keep the object that was read: the core must not fetch another one
+    if ( my $uri = $oidc_request->{request_uri} ) {
+        return {}
+          unless $self->oidc->isUriAllowedForRP( $uri, $rp,
+            'oidcRPMetaDataOptionsRequestUris', 1 );
+        my $jwt = $self->oidc->getRequestJWT( $uri, $rp ) or return {};
+        $oidc_request->{request} = $jwt;
+        delete $oidc_request->{request_uri};
+    }
+
+    my $claims =
+      eval { $self->oidc->decodeJWT( $oidc_request->{request}, undef, $rp ) };
+    return {} unless ref $claims eq 'HASH';
+    return { map { $_ => $claims->{$_} } grep { !/^_/ } keys %$claims };
+}
+
 # Hook: oidcGotRequest
 # Parse `grant_management_action` and `grant_id` from the request, validate
 # against the per-RP mode, and stash on $req->data->{DATA_KEY} so the rest
@@ -87,28 +134,24 @@ sub parseGrantManagementParam {
     my $mode = $self->oidc->rpOptions->{$rp}
       ->{oidcRPMetaDataOptionsGrantManagement} // '';
 
-    # A PAR request_uri is resolved by oidc-par later in the same hook chain.
-    # Until then the request is not known: neither enforce the required mode
-    # nor reject a browser-side value. oidc-par calls this hook back once the
-    # pushed request is resolved, whatever the plugin order.
-    if (   $oidc_request->{request_uri}
-        and not $oidc_request->{_parResolved}
-        and $self->p->loadedModules->{
-            'Lemonldap::NG::Portal::Plugins::OIDCPushedAuthRequest'}
-        and $oidc_request->{request_uri} =~
-        m{^urn:ietf:params:oauth:request_uri:} )
-    {
-        return PE_OK;
-    }
+    # A pushed or signed request is resolved by oidc-par or oidc-jar, maybe
+    # later in the same hook chain. Until then the request is not known:
+    # neither enforce the required mode nor reject a browser-side value. They
+    # call this hook back, whatever the plugin order.
+    my $params = $self->_protectedParameters( $req, $oidc_request );
+    return PE_OK if $params and $params->{_pending};
 
-    # Once a pushed request is resolved, only its values are valid: never
-    # fall back to the front-channel parameters (RFC 9126 section 3).
-    my $action   = $oidc_request->{grant_management_action};
-    my $grant_id = $oidc_request->{grant_id};
-    unless ( $oidc_request->{_parResolved} ) {
-        $action   //= $req->param('grant_management_action');
-        $grant_id //= $req->param('grant_id');
-    }
+    # Once the request is resolved, only its values are valid: never fall back
+    # to the front-channel parameters.
+    my $action =
+        $params
+      ? $params->{grant_management_action}
+      : $oidc_request->{grant_management_action}
+      // $req->param('grant_management_action');
+    my $grant_id =
+        $params
+      ? $params->{grant_id}
+      : $oidc_request->{grant_id} // $req->param('grant_id');
 
     # Defensive: drop any context an earlier hook may have stored, so a
     # resolved request without an action cannot reuse a browser-side value.

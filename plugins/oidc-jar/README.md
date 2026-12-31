@@ -47,6 +47,31 @@ The reverse order also works: JAR leaves
 the request it resolved, so JAR claim checks and
 `RequireSignedRequestObject` still apply.
 
+## Only the signed parameters count
+
+As required by [RFC 9101 section 6.3](https://www.rfc-editor.org/rfc/rfc9101#section-6.3),
+when a request uses a `request` object or a `request_uri`, every parameter is
+read from the request object. Those of the URL are ignored, except `client_id`,
+and `response_type`, which must be the same if it is sent. This also holds for
+the parameters read by `oidc-rar`, `oidc-resource-indicators`,
+`oidc-grant-management` and `oidc-jarm`.
+
+The client must therefore sign its **whole** request: `response_type`, `scope`,
+`redirect_uri`, and `state`, `nonce`, `code_challenge`... when it uses them. A
+client that signs only a part of it, as OpenID Connect Core section 6.1 allows,
+is refused or loses the unsigned parameters. Their names are logged
+(`JAR: ignored parameters, not in the request object`), at the `notice` level
+if `response_type`, `scope`, `redirect_uri`, `state`, `nonce` or
+`code_challenge` is one of them, else at the `info` level.
+
+Two limits come from the core:
+
+- before the login, it still reads `prompt`, `login_hint` and `acr_values` from
+  the URL. They only change the login step: the signed values are checked
+  afterwards.
+- since LLNG 2.24, it refuses a request object whose `response_mode` is a JARM
+  one (`jwt`, `query.jwt`...).
+
 ## Requirements
 
 - LemonLDAP::NG >= 2.23.2
@@ -130,6 +155,17 @@ A request object header and payload must be JSON objects. `exp`, `nbf` and
 `iat` must be finite numbers; lists, objects, `NaN` and `Inf` are refused.
 `jti` must be a non-empty string, non-Latin-1 characters are hashed safely,
 and an empty or falsy `jti` counts as a replay.
+
+A `jti` is accepted once. The request may still go through the consent form or
+a new authentication: the portal then presents the same object again, which is
+accepted until the request is answered, for the same SSO session only. A code,
+tokens or a refused consent are answers. The other errors sent to the client
+(`login_required`, `invalid_scope`, access denied by the rule of the RP...) are
+not: until its `exp`, the same object may then be presented again by the same
+SSO session.
+
+`exp` and `oidcRPMetaDataOptionsJarMaxAge` still apply when the request is
+presented again: give them enough time to cover these screens.
 
 ## Status
 

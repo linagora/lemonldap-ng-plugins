@@ -165,6 +165,53 @@ sub _detailsHash {
     return sha256_hex( join( "\0", $rp, $user // '', $bytes ) );
 }
 
+# Parameters of the request, when the URL must not be read: once the client
+# pushed (RFC 9126 section 4) or signed (RFC 9101 section 6.3) its request, only
+# those values count. Returns undef for a plain request.
+sub _protectedParameters {
+    my ( $self, $req, $oidc_request ) = @_;
+    my $loaded = $self->p->loadedModules;
+    my $uri    = $oidc_request->{request_uri} // '';
+
+    # oidc-par and oidc-jar call this plugin back once the request is known,
+    # whatever the plugin order.
+    return { _pending => 1 }
+      if $uri =~ /\Aurn:ietf:params:oauth:request_uri:/
+      and $loaded->{'Lemonldap::NG::Portal::Plugins::OIDCPushedAuthRequest'};
+    if ( $uri or $oidc_request->{request} ) {
+        return $oidc_request if $oidc_request->{_requestObjectApplied};
+        return { _pending => 1 }
+          if $loaded->{'Lemonldap::NG::Portal::Plugins::OIDCJar'}
+          and !$oidc_request->{_jarRequestProcessed};
+        return $self->_readRequestObject($oidc_request);
+    }
+    return $oidc_request->{_parResolved} ? $oidc_request : undef;
+}
+
+# Without oidc-jar, the core only reads the request object after the
+# oidcGotRequest hook. Read it now, with the same checks. An unusable object
+# gives no parameter: the core refuses the request.
+sub _readRequestObject {
+    my ( $self, $oidc_request ) = @_;
+    my $rp = $self->oidc->getRP( $oidc_request->{client_id} // '' )
+      or return {};
+
+    # Keep the object that was read: the core must not fetch another one
+    if ( my $uri = $oidc_request->{request_uri} ) {
+        return {}
+          unless $self->oidc->isUriAllowedForRP( $uri, $rp,
+            'oidcRPMetaDataOptionsRequestUris', 1 );
+        my $jwt = $self->oidc->getRequestJWT( $uri, $rp ) or return {};
+        $oidc_request->{request} = $jwt;
+        delete $oidc_request->{request_uri};
+    }
+
+    my $claims =
+      eval { $self->oidc->decodeJWT( $oidc_request->{request}, undef, $rp ) };
+    return {} unless ref $claims eq 'HASH';
+    return { map { $_ => $claims->{$_} } grep { !/^_/ } keys %$claims };
+}
+
 # Hook: oidcGotRequest
 # Layer 1 only (type allowlist). The Perl rule is enforced later, once user
 # attributes are known, in oidcGenerateCode.
@@ -175,13 +222,22 @@ sub _detailsHash {
 sub parseAuthorizationDetails {
     my ( $self, $req, $oidc_request ) = @_;
 
-    # PAR (oidc-par plugin) populates $oidc_request from a stored PAR session;
-    # direct authorize calls go through $req->param. Once a pushed request is
-    # resolved, only its authorization_details are valid: never fall back to
-    # a value added to the front-channel URL.
-    my $raw = $oidc_request->{authorization_details};
-    unless ( $oidc_request->{_parResolved} ) {
-        $raw //= $req->param('authorization_details');
+    # Pushed or signed request: never fall back to a value added to the
+    # front-channel URL.
+    my $raw;
+    if ( my $params = $self->_protectedParameters( $req, $oidc_request ) ) {
+        $raw = $params->{authorization_details};
+
+        # A request object holds the list itself. The canonical form keeps the
+        # consent token valid when the request is posted again.
+        if ( ref $raw ) {
+            $raw = JSON->new->canonical->allow_nonref->encode($raw);
+            utf8::upgrade($raw);
+        }
+    }
+    else {
+        $raw = $oidc_request->{authorization_details}
+          // $req->param('authorization_details');
 
         # The consent form carries the details as a base64 hidden field, so
         # that the JSON quotes do not break the HTML attribute. It is
@@ -200,7 +256,9 @@ sub parseAuthorizationDetails {
     my $rp        = $client_id ? $self->oidc->getRP($client_id) : undef;
     unless ($rp) {
         $self->logger->error(
-            "RAR: client_id $client_id has no matching RP, ignoring "
+            'RAR: client_id '
+              . $self->_logExcerpt($client_id)
+              . ' has no matching RP, ignoring '
               . "authorization_details" );
         return PE_OK;
     }
@@ -239,7 +297,8 @@ sub parseAuthorizationDetails {
 
     my $details = eval { JSON->new->decode($json) };
     if ($@) {
-        $self->logger->error("RAR: malformed authorization_details JSON: $@");
+        $self->logger->error( 'RAR: malformed authorization_details JSON: '
+              . $self->_logExcerpt($@) );
         return PE_ERROR;
     }
 
@@ -265,12 +324,16 @@ sub parseAuthorizationDetails {
         }
         if ( %$globalSet and !$globalSet->{$type} ) {
             $self->logger->error(
-                "RAR: type `$type` not in service-level allowlist");
+                'RAR: type `'
+                  . $self->_logExcerpt($type)
+                  . '` not in service-level allowlist' );
             return PE_ERROR;
         }
         if ( %$rpSet and !$rpSet->{$type} ) {
             $self->logger->error(
-                "RAR: type `$type` not in RP `$rp` allowlist");
+                'RAR: type `'
+                  . $self->_logExcerpt($type)
+                  . "` not in RP `$rp` allowlist" );
             return PE_ERROR;
         }
     }
@@ -342,7 +405,7 @@ sub enforceRulesAndStoreOnCode {
     return PE_ERROR unless $self->enforceRules( $req, $rp, $details );
     delete $req->data->{_rar_unchecked};
 
-    $code_payload->{ &SESSION_KEY } = $details;
+    $code_payload->{ &SESSION_KEY } = $self->_toSession($details);
     return PE_OK;
 }
 
@@ -401,14 +464,14 @@ sub loadDetailsAtTokenEndpoint {
     if ( $grant_type eq 'authorization_code' ) {
         my $code = $req->param('code') or return PE_OK;
         my $codeSession = $self->oidc->getAuthorizationCode($code) or return PE_OK;
-        if ( my $d = $codeSession->data->{ &SESSION_KEY } ) {
+        if ( my $d = $self->_fromSession( $codeSession->data ) ) {
             $req->data->{ &SESSION_KEY } = $d;
         }
     }
     elsif ( $grant_type eq 'refresh_token' ) {
         my $rt = $req->param('refresh_token') or return PE_OK;
         my $refreshSession = $self->oidc->getRefreshToken($rt) or return PE_OK;
-        if ( my $d = $refreshSession->data->{ &SESSION_KEY } ) {
+        if ( my $d = $self->_fromSession( $refreshSession->data ) ) {
             $req->data->{ &SESSION_KEY } = $d;
         }
     }
@@ -421,7 +484,8 @@ sub storeOnRefresh {
     my ( $self, $req, $refresh_info, $rp, $offline ) = @_;
 
     my $details = $req->data->{ &SESSION_KEY };
-    $refresh_info->{ &SESSION_KEY } = $details if $details;
+    $refresh_info->{ &SESSION_KEY } = $self->_toSession($details)
+      if $details;
     return PE_OK;
 }
 
@@ -431,10 +495,33 @@ sub storeOnRefresh {
 sub restoreFromRefresh {
     my ( $self, $req, $rp, $refreshInfo, $sessionInfo ) = @_;
 
-    if ( my $d = $refreshInfo->{ &SESSION_KEY } ) {
+    if ( my $d = $self->_fromSession($refreshInfo) ) {
         $req->data->{ &SESSION_KEY } = $d;
     }
     return PE_OK;
+}
+
+# Form of the details in a session. Before LLNG 3.0, a wide character makes some
+# backends (File) return the whole session as UTF-8 bytes. LLNG 2.23 hid this
+# with its local cache, 2.24 does not. Non-ASCII details are then stored as
+# ASCII JSON, the others as a list, which other plugins read too.
+sub _toSession {
+    my ( $self, $details ) = @_;
+    my $json = JSON->new->canonical->encode($details);
+    return $details unless $json =~ /[^\x00-\x7F]/;
+    return JSON->new->ascii->canonical->encode($details);
+}
+
+# Both forms are read: sessions of earlier versions, or of other plugins, hold
+# a list
+sub _fromSession {
+    my ( $self, $data ) = @_;
+    my $details = $data->{ &SESSION_KEY } or return undef;
+    return $details if ref $details;
+    $details = eval { JSON->new->decode($details) };
+    return $details if ref $details eq 'ARRAY';
+    $self->logger->error('RAR: unreadable authorization_details in session');
+    return undef;
 }
 
 # Recursively turn decoded characters into UTF-8 bytes (keys included).
@@ -479,7 +566,7 @@ sub addToAccessToken {
     if ( my $jti = $payload->{jti} ) {
         my $update =
           $self->oidc->can('updateState') || $self->oidc->can('updateToken');
-        $self->oidc->$update( $jti, { &SESSION_KEY => $d } );
+        $self->oidc->$update( $jti, { &SESSION_KEY => $self->_toSession($d) } );
     }
     return PE_OK;
 }
@@ -490,7 +577,7 @@ sub addToTokenResponse {
     my ( $self, $req, $rp, $tokensResponse, $oidcSession, $userSession,
         $grant_type ) = @_;
 
-    my $d = $oidcSession->{ &SESSION_KEY } || $req->data->{ &SESSION_KEY };
+    my $d = $self->_fromSession($oidcSession) || $req->data->{ &SESSION_KEY };
     $tokensResponse->{authorization_details} = $d if $d;
     return PE_OK;
 }
@@ -499,7 +586,7 @@ sub addToTokenResponse {
 # Expose authorization_details on RFC 7662 introspection (RFC 9396 §10).
 sub addToIntrospection {
     my ( $self, $req, $response, $rp, $token_data ) = @_;
-    if ( my $d = $token_data->{ &SESSION_KEY } ) {
+    if ( my $d = $self->_fromSession($token_data) ) {
         $response->{authorization_details} = $d;
     }
     return PE_OK;
@@ -554,6 +641,14 @@ sub injectConsentDetails {
     $json = decode( 'UTF-8', $json );
     $args->{params}->{ &CONSENT_TPL_VAR } = encode_entities($json);
     return PE_OK;
+}
+
+# Text of a request in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 1;

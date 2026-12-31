@@ -235,6 +235,116 @@ subtest 'a forged response leaves the state usable' => sub {
         'the genuine response still opens a session' );
 };
 
+# Start an authentication on the RP, give the pdata, the state and the
+# parameters sent back by the OP for a user already logged in
+sub startAuth {
+    my $res     = $rp->_get( '/', accept => 'text/html' );
+    my @rpPdata = rpPdata($res);
+    my ( $url, $query ) = expectRedirection( $res,
+        qr#http://auth.op.com(/oauth2/authorize)\?(.*)$# );
+    return ( $url, $query, @rpPdata );
+}
+
+subtest 'an unsigned response is refused' => sub {
+    my ( $url, $query, @rpPdata ) = startAuth();
+    my $idpId = login( $op, 'french' );
+
+    # The OP ignores the requested response mode
+    ( my $plain = $query ) =~ s/response_mode=query\.jwt/response_mode=query/;
+    isnt( $plain, $query, 'plain response asked' );
+    my $res = $op->_get(
+        $url,
+        query  => $plain,
+        accept => 'text/html',
+        cookie => "lemonldap=$idpId",
+    );
+    my ($params) = expectRedirection( $res, qr#\?(.*code=.*)$# );
+    my $callback = sub {
+        return $rp->_get(
+            '/',
+            query  => 'openidconnectcallback=1&' . $_[0],
+            accept => 'text/html',
+            @rpPdata,
+        );
+    };
+    my $state = URI->new("http://x/?$query")->query_form_hash->{state};
+    foreach my $try (
+        $params,
+        "$params&response=",
+        buildForm( { state => $state, error => 'access_denied' } ),
+      )
+    {
+        $res = $callback->($try);
+        ok( !getCookies($res)->{lemonldap}, 'no session' );
+        expectPortalError( $res, 24, 'refused by the plugin' );
+    }
+
+    # The state was not consumed: the genuine response still works
+    $res = $op->_get(
+        $url,
+        query  => $query,
+        accept => 'text/html',
+        cookie => "lemonldap=$idpId",
+    );
+    my ($signed) = expectRedirection( $res, qr#\?(.*response=.*)$# );
+    ok( getCookies( $callback->($signed) )->{lemonldap},
+        'the signed response opens a session' );
+};
+
+subtest 'an unsigned response is accepted without JARM' => sub {
+    my $opt =
+      $rp->p->loadedModules->{'Lemonldap::NG::Portal::Auth::OpenIDConnect'}
+      ->opOptions->{op};
+    local $opt->{oidcOPMetaDataOptionsResponseMode} = 'query';
+    my ( $url, $query, @rpPdata ) = startAuth();
+    my $idpId = login( $op, 'french' );
+    my $res   = $op->_get(
+        $url,
+        query  => $query,
+        accept => 'text/html',
+        cookie => "lemonldap=$idpId",
+    );
+    my ($params) = expectRedirection( $res, qr#\?(.*code=.*)$# );
+    $res = $rp->_get(
+        '/',
+        query  => "openidconnectcallback=1&$params",
+        accept => 'text/html',
+        @rpPdata,
+    );
+    ok( getCookies($res)->{lemonldap}, 'session opened' );
+};
+
+subtest 'a code next to a signed response is ignored' => sub {
+    my ( $url, $query, @rpPdata ) = startAuth();
+    my $idpId = login( $op, 'french' );
+    ( my $plain = $query ) =~ s/response_mode=query\.jwt/response_mode=query/;
+    my $res = $op->_get(
+        $url,
+        query  => $plain,
+        accept => 'text/html',
+        cookie => "lemonldap=$idpId",
+    );
+    my ($code) = expectRedirection( $res, qr#[?&]code=([^&]*)# );
+    my $issuer =
+      $op->p->loadedModules->{'Lemonldap::NG::Portal::Issuer::OpenIDConnect'};
+    my $signed = $issuer->createJWT(
+        {
+            iss   => 'http://auth.op.com/',
+            aud   => 'rpid',
+            exp   => time + 300,
+            state => URI->new("http://x/?$query")->query_form_hash->{state},
+        },
+        'RS256', 'rp'
+    );
+    $res = $rp->_get(
+        '/',
+        query  => "openidconnectcallback=1&response=$signed&code=$code",
+        accept => 'text/html',
+        @rpPdata,
+    );
+    ok( !getCookies($res)->{lemonldap}, 'no session' );
+};
+
 subtest 'a response whose payload is not an object is refused' => sub {
     for my $jwt (
         'eyJhbGciOiJSUzI1NiJ9.WzEsMl0.c2ln',    # [1,2]

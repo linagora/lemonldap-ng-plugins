@@ -59,8 +59,10 @@ For each OIDC RP:
 | -------------------------- | -------- | ---------------------------------------------- |
 | `oidcRPMetaDataOptionsPAR` | disabled | PAR mode: `disabled`, `allowed`, or `required` |
 
-When set to `required`, the RP **must** use PAR — direct authorization
-requests without a `request_uri` are rejected.
+When set to `required`, the RP **must** use PAR: only a `request_uri` issued by
+this PAR endpoint to this RP is accepted. A plain request, a `request` object
+sent directly, or a `request_uri` registered in
+`oidcRPMetaDataOptionsRequestUris` are refused.
 
 ### As OIDC Client (SP)
 
@@ -82,11 +84,22 @@ the OP's discovery document.
 3. **RP redirects** user to `/oauth2/authorize?client_id=...&request_uri=urn:...`
 4. **LLNG resolves** the `request_uri`, loads the stored parameters and
    proceeds with the normal authorization flow. The session is deleted once
-   the authorization response is produced (code, or implicit/hybrid tokens),
-   so a consent form that posts the `request_uri` again can complete; it
+   the authorization response is produced (code, implicit/hybrid tokens, or
+   refused consent; the other errors leave it until it expires), so a
+   consent form that posts the `request_uri` again can complete; it
    remains single-use after that. Give `oidcServicePushedAuthExpiration`
    enough time to cover the consent screen: the session must still exist when
    the form is submitted.
+
+### Which parameters count
+
+- Every pushed parameter is kept, including those defined by other plugins or
+  by later versions of LLNG (`claims`, `dpop_jkt`, ...). Client credentials
+  (`client_secret`, `client_assertion`...) and names starting with `_` are not.
+- On `/oauth2/authorize`, only the pushed parameters are used: anything added
+  to the URL next to `client_id` and `request_uri` is ignored.
+- A pushed request holding a `request_uri`, or the same parameter twice
+  (`resource` excepted), is refused with `invalid_request`.
 
 ## Security Benefits
 

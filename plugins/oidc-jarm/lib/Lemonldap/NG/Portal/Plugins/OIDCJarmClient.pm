@@ -73,7 +73,28 @@ sub extractJarmResponse {
     my ( $self, $req, $callback_params ) = @_;
 
     my $jarm_response = $req->param('response');
-    return PE_OK unless $jarm_response;
+    unless ($jarm_response) {
+
+        # The OP was asked for a signed response: a plain one may be forged,
+        # or have lost its protection on the way. Without a valid state, the
+        # core refuses the response by itself.
+        my $state = $callback_params->{state};
+        my $op = defined $state && !ref $state && length $state
+          ? $self->_stateOp($state)
+          : undef;
+        return PE_OK unless $op;
+        my $mode =
+          $self->oidc->opOptions->{$op}->{oidcOPMetaDataOptionsResponseMode}
+          // '';
+        return PE_OK unless $mode =~ /(?:\A|\.)jwt\z/;
+
+        my $error = $self->_logExcerpt( $callback_params->{error} );
+        $self->userLogger->error(
+            "JARM: OP $op sent an unsigned response, but its response mode is "
+              . $mode
+              . ( length $error ? " (error: $error)" : '' ) );
+        return PE_ERROR;
+    }
 
     $self->logger->debug("JARM response detected");
 
@@ -158,6 +179,11 @@ sub extractJarmResponse {
         return PE_ERROR;
     }
 
+    unless ( grep { $payload->{$_} } qw(code error id_token access_token) ) {
+        $self->logger->error("JARM response holds no authorization response");
+        return PE_ERROR;
+    }
+
     # The response is verified: consume the state now.
     unless ( $self->oidc->extractState( $req, $state ) ) {
         $self->logger->error("Cannot extract state from JARM response");
@@ -168,6 +194,11 @@ sub extractJarmResponse {
         $self->logger->error("JARM state OP mismatch");
         return PE_ERROR;
     }
+
+    # Only the signed parameters count, not the ones next to the response
+    delete @$callback_params{
+        qw(code error error_description error_uri id_token access_token)};
+    $callback_params->{iss} = $payload->{iss};
 
     # Extract verified parameters
     # Store state as hashref so Auth::OpenIDConnect skips extractState
@@ -182,6 +213,9 @@ sub extractJarmResponse {
     $callback_params->{error_description} = $payload->{error_description}
       if $payload->{error_description};
 
+    $callback_params->{error_uri} = $payload->{error_uri}
+      if $payload->{error_uri};
+
     # For implicit/hybrid flows
     $callback_params->{id_token} = $payload->{id_token}
       if $payload->{id_token};
@@ -190,6 +224,14 @@ sub extractJarmResponse {
 
     $self->logger->debug("JARM response successfully extracted and verified");
     return PE_OK;
+}
+
+# Text of a request in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 1;

@@ -17,9 +17,13 @@ extends 'Lemonldap::NG::Portal::Lib::OIDCPlugin';
 
 our $VERSION = '2.23.0';
 
+use constant RESUME_KEY => 'llng_jar_resume';
+
 use constant hook => {
-    oidcGotRequest       => 'processJarRequest',
-    oidcGenerateMetadata => 'advertiseJarMetadata',
+    oidcGotRequest                    => 'processJarRequest',
+    oidcGenerateCode                  => 'closeJti',
+    oidcGenerateAuthorizationResponse => 'closeJti',
+    oidcGenerateMetadata              => 'advertiseJarMetadata',
 };
 
 sub init {
@@ -129,8 +133,77 @@ sub processJarRequest {
             return $self->_jarError( $req, $oidc_request,
                 'invalid_request_object', $err );
         }
+        my $h = $self->_applyRequestObject( $req, $oidc_request, $claims );
+
+        # The user refuses the consent: this is an answer too, but the core
+        # has no hook for it.
+        return $self->closeJti($req)
+          if $h == PE_OK and $self->_consentRefused($req);
+        return $h;
     }
 
+    return PE_OK;
+}
+
+# RFC 9101 section 6.3: only the parameters of the request object may be used.
+# The core lets them override those of the URL, but keeps the URL value of a
+# parameter the client did not sign. Drop everything else here, and give the
+# signed values to the plugins, which the core only merges after this hook.
+sub _applyRequestObject {
+    my ( $self, $req, $oidc_request, $claims ) = @_;
+
+    # The core compares client_id and response_type with the request object:
+    # leave it the received values. The keys starting with "_" are set by the
+    # plugins.
+    my @ignored;
+    for my $param ( grep { !/^(?:_.*|request|client_id)\z/s }
+        keys %$oidc_request )
+    {
+        if ( exists $claims->{$param} ) {
+            next if $param eq 'response_type';
+        }
+        else {
+            push @ignored, $param;
+        }
+        delete $oidc_request->{$param};
+    }
+    # The names an administrator needs when a client signs too little
+    my $level =
+      ( grep {
+            /^(?:response_type|scope|redirect_uri|state|nonce|code_challenge)\z/
+        } @ignored ) ? 'notice' : 'info';
+    $self->logger->$level(
+        'JAR: ignored parameters, not in the request object: '
+          . $self->_logExcerpt( join( ', ', sort @ignored ) ) )
+      if @ignored;
+
+    # RFC 9101 section 4: request and request_uri are not valid claims
+    for my $param ( grep { !/^(?:_.*|request|request_uri|client_id)\z/s }
+        keys %$claims )
+    {
+        $oidc_request->{$param} //= $claims->{$param};
+    }
+
+    # Plugins must not fall back to the front-channel parameters any more
+    $oidc_request->{_requestObjectApplied} = 1;
+
+    # They may have run before us: call them back on the signed parameters, so
+    # that the result does not depend on the plugin order.
+    delete $oidc_request->{_jarmRequestProcessed};
+    for (
+        [ OIDCJarm               => 'processJarmRequest' ],
+        [ OIDCRichAuthRequest    => 'parseAuthorizationDetails' ],
+        [ OIDCResourceIndicators => 'captureResourceParam' ],
+        [ OIDCGrantManagement    => 'parseGrantManagementParam' ],
+      )
+    {
+        my ( $name, $method ) = @$_;
+        my $plugin =
+          $self->p->loadedModules->{"Lemonldap::NG::Portal::Plugins::$name"};
+        next unless $plugin and $plugin->can($method);
+        my $h = $plugin->$method( $req, $oidc_request );
+        return $h unless $h == PE_OK;
+    }
     return PE_OK;
 }
 
@@ -231,7 +304,7 @@ sub _extractAndValidateClaims {
         my $jti = $claims->{jti};
         return ( undef, "jti claim must be a non-empty string" )
           if ref $jti or !length $jti;
-        my $replay = $self->_checkAndStoreJti( $rp, $claims );
+        my $replay = $self->_checkAndStoreJti( $req, $jwt, $rp, $claims );
         return ( undef, $replay ) if $replay;
     }
 
@@ -261,9 +334,12 @@ sub _parPlugin {
 }
 
 # Anti-replay: a session keyed by sha256(rp . jti) is stored for the lifetime
-# of the request object. Any second sighting is a replay.
+# of the request object. Any second sighting is a replay, except when the portal
+# itself presents the request again before it was answered: same object, and
+# either the same SSO session (consent form) or a request that the portal
+# restored after a new authentication.
 sub _checkAndStoreJti {
-    my ( $self, $rp, $claims ) = @_;
+    my ( $self, $req, $jwt, $rp, $claims ) = @_;
 
     my $jti = $claims->{jti};
 
@@ -280,11 +356,28 @@ sub _checkAndStoreJti {
             kind      => $self->oidc->sessionKind,
         }
     );
+    my $digest  = sha256_hex($jwt);
+    my $session = length( $req->id // '' ) ? sha256_hex( $req->id ) : '';
     if ( !$existing->error
         and $existing->data
         and defined $existing->data->{jti} )
     {
-        return "JAR jti has already been used (replay detected)";
+        my $pending = $existing->data->{pending} // '';
+        my $owner   = $existing->data->{session} // '';
+        unless (
+            $pending eq $digest
+            and ( ( $session and $owner eq $session )
+                or ( $req->env->{ &RESUME_KEY } // '' ) eq $digest )
+          )
+        {
+            return "JAR jti has already been used (replay detected)";
+        }
+        $self->logger->debug('JAR: request resumed');
+        $existing->update( { session => $session } )
+          if $session and $owner ne $session;
+        $self->_openJti( $req, $id, $digest,
+            $existing->data->{_utime} + ( $self->conf->{timeout} || 72000 ) );
+        return undef;
     }
 
     my $now = time;
@@ -305,6 +398,10 @@ sub _checkAndStoreJti {
                 _utime => $now + $ttl - $timeout,
                 jti    => $jtiBytes,
                 rp     => $rp,
+
+                # Until the request is answered, see closeJti()
+                pending => $digest,
+                session => $session,
             },
         }
     );
@@ -314,7 +411,124 @@ sub _checkAndStoreJti {
         return "Unable to store jti in replay cache";
     }
 
+    $self->_openJti( $req, $id, $digest, $now + $ttl );
     return undef;
+}
+
+# True if the user pressed "Refuse" on the consent form. LLNG 2.23 replaces the
+# parameter by 1 or -1 once checked, later versions keep the result apart.
+sub _consentRefused {
+    my ( $self, $req ) = @_;
+    my $confirmed =
+        $self->p->can('userConfirmed')
+      ? $self->p->userConfirmed($req)
+      : $req->param('confirm');
+    return ( $confirmed // '' ) eq '-1';
+}
+
+# Create a session under a fixed id. True for a single caller, false if the
+# record exists.
+sub _createOnce {
+    my ( $self, $id, $info, $ttl ) = @_;
+    my %opts   = $self->oidc->_storeOpts;
+    my $module = $opts{storageModule};
+    my %args   = (
+        %opts,
+        hashStore => 0,
+        kind      => $self->oidc->sessionKind,
+    );
+
+    # Stores without an exclusive creation overwrite the record. This read also
+    # loads the storage module.
+    return 0
+      unless Lemonldap::NG::Common::Session->new( { %args, id => $id } )->error;
+
+    # The Redis store is one of them, but Redis can do it
+    if ( $module->can('_getRedis') ) {
+        my $created = eval {
+            $module->_getRedis( { %{ $opts{storageModuleOptions} || {} } } )
+              ->set(
+                $id,
+                to_json( {
+                        %$info,
+                        _session_id   => $id,
+                        _session_kind => $self->oidc->sessionKind,
+                    }
+                ),
+                'EX', int($ttl) + 1, 'NX'
+              );
+        };
+        $self->logger->error("Unable to write in Redis: $@") if $@;
+        return $created ? 1 : 0;
+    }
+
+    # File, SQL (primary key) and LDAP fail if the id exists. `setId` only
+    # creates, whereas `id` with `force` would update a record created meanwhile.
+    my $session = Lemonldap::NG::Common::Session->new( {
+            %args,
+            storageModuleOptions =>
+              { %{ $opts{storageModuleOptions} || {} }, setId => $id },
+            info => $info,
+        }
+    );
+    return $session->error ? 0 : 1;
+}
+
+# Remember the request object being processed. The core saves the environment
+# with the request when it asks for a new authentication, and restores it
+# afterwards: this mark does not go through the browser.
+sub _openJti {
+    my ( $self, $req, $id, $digest, $end ) = @_;
+    $req->data->{_jarJti} = { id => $id, end => $end };
+    $req->env->{ &RESUME_KEY } = $digest;
+}
+
+# Hooks: oidcGenerateCode, oidcGenerateAuthorizationResponse
+# The request is answered: from now on its jti is refused for everyone.
+sub closeJti {
+    my ( $self, $req ) = @_;
+    my $open = delete $req->data->{_jarJti} or return PE_OK;
+    my $id   = $open->{id};
+
+    # Simultaneous requests may all see a pending jti: the record, created
+    # once, tells which one may answer.
+    my $ttl = $open->{end} - time;
+    $ttl = 0 if $ttl < 0;
+    $ttl += 60;
+    unless (
+        $self->_createOnce(
+            sha256_hex("jar-used:$id"),
+            {
+                _type  => 'jar_used',
+                _utime => time + $ttl - ( $self->conf->{timeout} || 72000 ),
+            },
+            $ttl
+        )
+      )
+    {
+        $self->logger->error('JAR: request object already used');
+        return PE_ERROR;
+    }
+
+    my $stored = Lemonldap::NG::Common::Session->new( {
+            $self->oidc->_storeOpts(),
+            hashStore => $self->conf->{hashedSessionStore},
+            id        => $id,
+            kind      => $self->oidc->sessionKind,
+        }
+    );
+
+    # Another request answered it in the meantime
+    if ( $stored->error or !$stored->data or !$stored->data->{pending} ) {
+        $self->logger->error('JAR: request object already used');
+        return PE_ERROR;
+    }
+    unless ( $stored->update( { pending => undef } ) ) {
+        $self->logger->error( 'JAR: unable to update the replay cache: '
+              . ( $stored->error // '' ) );
+        return PE_ERROR;
+    }
+    return PE_OK;
 }
 
 # The core has no hook around request_uri fetching (getRequestJWT is called
@@ -374,7 +588,7 @@ sub _sslOpts {
     return \%opts;
 }
 
-# Text of a remote server in a log line: short, and on a single line
+# Text of a remote server, or of a request, in a log line: short, and on a single line
 sub _logExcerpt {
     my ( $self, $text ) = @_;
     $text = substr( $text // '', 0, 200 );

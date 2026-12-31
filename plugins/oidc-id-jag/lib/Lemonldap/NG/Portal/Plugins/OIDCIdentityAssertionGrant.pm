@@ -424,7 +424,10 @@ sub _getUserData {
 sub _forwardedAuthorizationDetails {
     my ( $self, $tokenData, $target ) = @_;
 
+    # oidc-rar stores a list, or JSON when it holds non-ASCII characters
     my $details = $tokenData->{ &RAR_SESSION_KEY };
+    $details = eval { JSON->new->decode($details) }
+      if $details and !ref $details;
     return unless $details and ref($details) eq 'ARRAY' and @$details;
 
     # Fail closed: the target authorization server is a different trust
@@ -453,7 +456,9 @@ sub _forwardedAuthorizationDetails {
               . ( @$details - @kept )
               . " authorization_details entry(ies) not accepted by $target" );
     }
-    return \@kept;
+
+    # createJWT() expects UTF-8 bytes, not characters
+    return JSON->new->decode( JSON->new->utf8->encode( \@kept ) );
 }
 
 # Hook: oidcGenerateIDToken

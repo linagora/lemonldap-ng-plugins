@@ -49,9 +49,12 @@ LWP::Protocol::PSGI->register(
 
 # Helpers -------------------------------------------------------------------
 
+# Only the parameters of the request object count (RFC 9101 section 6.3)
+my %required = ( response_type => 'code', scope => 'openid' );
+
 sub signedRequestObject {
     my ($payload) = @_;
-    return $i->createJWT( $payload, 'HS256', 'rp' );
+    return $i->createJWT( { %required, %$payload }, 'HS256', 'rp' );
 }
 
 sub encryptedRequestObject {
@@ -85,6 +88,7 @@ subtest 'Signed request object via `request` parameter' => sub {
             scope         => 'openid',
             state         => 'xxyy',
             request       => signedRequestObject( {
+                    state        => 'xxyy',
                     client_id    => 'rpid',
                     redirect_uri => 'http://redirect.uri/',
                 }
@@ -104,6 +108,7 @@ subtest 'Encrypted + signed request object (JWE wrapping JWS)' => sub {
             scope         => 'openid',
             state         => 'enc1',
             request       => encryptedRequestObject( {
+                    state        => 'enc1',
                     client_id    => 'rpid',
                     redirect_uri => 'http://redirect.uri/',
                 }
@@ -116,6 +121,7 @@ subtest 'Encrypted + signed request object (JWE wrapping JWS)' => sub {
 subtest 'Signed request object via `request_uri`' => sub {
     local %mockResponse = (
         body => signedRequestObject( {
+                state        => 'uri1',
                 client_id    => 'rpid',
                 redirect_uri => 'http://redirect.uri/',
             }
@@ -147,6 +153,7 @@ subtest 'request_uri still works after the plugin is initialised twice' => sub {
 
     local %mockResponse = (
         body => signedRequestObject( {
+                state        => 'twice',
                 client_id    => 'rpid',
                 redirect_uri => 'http://redirect.uri/',
             }
@@ -384,6 +391,7 @@ subtest 'Undecryptable JWE yields invalid_request_object' => sub {
 
 subtest 'compressed request objects are refused before any decoding' => sub {
     my %payload = (
+        %required,
         client_id    => 'rpid',
         redirect_uri => 'http://redirect.uri/',
     );
@@ -489,6 +497,7 @@ subtest 'Valid claims (iss/aud/exp/nbf/iat/jti) are accepted' => sub {
                     nbf          => $now - 10,
                     iat          => $now,
                     jti          => 'jti-valid-' . $now,
+                    state        => 'claims1',
                     client_id    => 'rpid',
                     redirect_uri => 'http://redirect.uri/',
                 }
@@ -593,6 +602,7 @@ subtest 'jti replay is rejected' => sub {
         iat          => $now,
         exp          => $now + 60,
         jti          => $jti,
+        state        => 'jti1',
         client_id    => 'rpid',
         redirect_uri => 'http://redirect.uri/',
     };
@@ -685,6 +695,7 @@ subtest 'request object: non-Latin-1 jti' => sub {
     my $idpId = login( $op, 'french' );
     my $jwt   = encode_jwt(
         payload => JSON->new->ascii->encode( {
+                %required,
                 client_id    => 'rpid',
                 redirect_uri => 'http://redirect.uri/',
                 jti          => "\x{263a}abc" . time,
