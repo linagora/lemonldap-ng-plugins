@@ -21,6 +21,12 @@ $Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'alice@m.org'} = {
     mail => 'alice@m.org',
 };
 
+$Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'alice@srv.org'} = {
+    uid  => 'alice@srv.org',
+    cn   => 'Alice Srv',
+    mail => 'alice@srv.org',
+};
+
 $Lemonldap::NG::Portal::UserDB::Demo::demoAccounts{'alice@int.org'} = {
     uid  => 'alice@int.org',
     cn   => 'Alice Int',
@@ -66,7 +72,11 @@ my %delegation = (
     'e5.org'   => '[::1]:8448',
     'int.org'  => 'host.int.org:8080',
 );
+
+# srv.org has no .well-known, only an SRV record
+my %srv = ( '_matrix-fed._tcp.srv.org' => 'host.hoster.org' );
 my %dns = (
+    ( map { $_ => '198.51.100.3' } qw(srv.org host.hoster.org) ),
     ( map { $_ => '198.51.100.1' }
           qw(m.org host.m.org evil.org host.evil.org atk.org host.atk.org
           uc.org host.uc.org) ),
@@ -77,7 +87,7 @@ my %dns = (
     'e4.org'          => '127.0.0.1',
 );
 
-my @contacted;
+my ( @contacted, $certName );
 my $app = sub {
     my $req  = Plack::Request->new(@_);
     my $host = $req->env->{HTTP_HOST};
@@ -87,6 +97,7 @@ my $app = sub {
         my %subs = (
             'host.m.org'    => { 'access_token=alice' => '@alice:m.org' },
             'host.int.org'  => { 'access_token=alice' => '@alice:int.org' },
+            'host.hoster.org' => { 'access_token=srv' => '@alice:srv.org' },
             'host.evil.org' => {
                 'access_token=alice' => '@alice:m.org',
                 'access_token=bob'   => '@bob:evil.org',
@@ -134,6 +145,9 @@ LWP::Protocol::PSGI->register($app);
         my $packet = Net::DNS::Packet->new($name);
         $packet->push( answer => Net::DNS::RR->new("$name 60 A $dns{$name}") )
           if $dns{$name} and ( $type // 'A' ) eq 'A';
+        $packet->push( answer =>
+              Net::DNS::RR->new("$name 60 SRV 0 0 8448 $srv{$name}") )
+          if $srv{$name} and ( $type // 'A' ) eq 'SRV';
         return $packet;
     }
 
@@ -144,6 +158,7 @@ LWP::Protocol::PSGI->register($app);
         my ( $self, $request ) = @_;
         $self->{ua}->_resolve( $request->uri->host, $request )
           or die "No suitable addresses found";
+        $certName = { $self->_extra_sock_opts }->{SSL_verifycn_name};
         my $env = req_to_psgi($request);
         $env->{HTTP_HOST} = $request->uri->host_port;
         my $res = res_from_psgi( $app->($env) );
@@ -249,6 +264,17 @@ foreach my $client (qw(mailrp listedrp)) {
     ok( expectJSON($res)->{access_token},
         "$client: \@alice:m.org found as alice\@m.org" );
 }
+
+# The certificate asked to an SRV target is the one of the Matrix server
+@contacted = ();
+my $srvRes = exchange(
+    $op, 'mailrp',
+    subject_token  => 'srv',
+    subject_issuer => 'srv.org',
+);
+ok( expectJSON($srvRes)->{access_token}, 'server found by its SRV record' );
+is( $contacted[-1], 'host.hoster.org:8448', 'the SRV target was contacted' );
+is( $certName, 'srv.org', 'the certificate must be the one of srv.org' );
 
 # A server answering for another domain is refused, even with "*"
 my $res = exchange(

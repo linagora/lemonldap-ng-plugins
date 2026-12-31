@@ -202,4 +202,40 @@ is_deeply(
     'SRV answers come lowest priority value first'
 );
 
+# An SRV record says where to connect. The name to authenticate stays the one
+# that was looked up: the server name, or the delegated one.
+{
+
+    package T::NotFound;
+    sub new { bless {}, shift }
+    sub get { HTTP::Response->new(404) }
+}
+my @srv = ( T::RR->new( target => 'other.example.net.', port => 1234 ) );
+foreach my $service (qw(_matrix-fed _matrix)) {
+    foreach my $case (
+        [ 'example.org',  T::NotFound->new,             'no .well-known' ],
+        [ 'delegated.eu', delegated('delegated.eu'), 'delegation' ],
+      )
+    {
+        my ( $name, $ua, $desc ) = @$case;
+        my $m = matrix(
+            ua  => $ua,
+            dns => T::DNS->new( "$service._tcp.$name" => [@srv] )
+        );
+        is_deeply(
+            [ $m->serverResolve('example.org') ],
+            [ "https://$name:1234/", 'https://other.example.net:1234/' ],
+            "$service, $desc: name to authenticate, then SRV target"
+        );
+        is( scalar $m->serverResolve('example.org'),
+            "https://$name:1234/",
+            "$service, $desc: the SRV target is never given alone" );
+    }
+}
+is_deeply(
+    [ matrix( ua => delegated('delegated.eu:99') )->serverResolve('example.org') ],
+    ['https://delegated.eu:99/'],
+    'no second value without SRV record'
+);
+
 done_testing();
