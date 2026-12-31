@@ -62,7 +62,7 @@ If several names map to the same level (almost always a config mistake), the **a
 
 LLNG 3.0 adds `acr` and `auth_time` to **every** JWT access token in core ([#3270](https://gitlab.ow2.org/lemonldap-ng/lemonldap-ng/-/issues/3270)), without a per-RP toggle. The plugin is therefore unnecessary on 3.0: it still fills the claims for RPs that opt in, and does nothing for the others, but core has already emitted them.
 
-Keep the plugin installed only if the same configuration must also run on 2.23.x, where `oidcRPMetaDataOptionsAcrClaims` is what enables the claims.
+Keep the plugin installed only if the same configuration must also run on 2.24, where `oidcRPMetaDataOptionsAcrClaims` is what enables the claims.
 
 ## Refresh token behavior
 

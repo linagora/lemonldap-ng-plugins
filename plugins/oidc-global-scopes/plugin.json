@@ -8,7 +8,7 @@
   "test_depends": [
     "oidc-par"
   ],
-  "llng_compat": ">=2.23.2",
+  "llng_compat": ">=2.24.0",
   "perl_requires": {},
   "customPlugins": "::Plugins::OIDCGlobalScopes",
   "tags": [
