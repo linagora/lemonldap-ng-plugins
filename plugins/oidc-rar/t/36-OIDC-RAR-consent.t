@@ -174,9 +174,10 @@ subtest 'a request object cannot drop the consent prompt' => sub {
       ->{'Lemonldap::NG::Portal::Issuer::OpenIDConnect'};
     my $jar = $issuer->createJWT(
         {
-            client_id     => 'rp_consent',
-            response_type => 'code',
-            prompt        => 'none',
+            client_id             => 'rp_consent',
+            response_type         => 'code',
+            prompt                => 'none',
+            authorization_details => decode_json( details('9999.00') ),
         },
         'HS256', 'rp_consent'
     );
@@ -190,7 +191,6 @@ subtest 'a request object cannot drop the consent prompt' => sub {
             client_id             => 'rp_consent',
             state                 => 'jar-bypass',
             redirect_uri          => 'http://rp.com/',
-            authorization_details => details('9999.00'),
             request               => $jar,
         }
     );

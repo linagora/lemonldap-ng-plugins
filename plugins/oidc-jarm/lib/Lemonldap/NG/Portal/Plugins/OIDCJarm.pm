@@ -74,8 +74,9 @@ sub processJarmRequest {
       $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsJarm} // '';
     unless ( $jarm_setting eq 'allowed' or $jarm_setting eq 'required' ) {
         $self->logger->error(
-"JARM response_mode $jarm_mode requested but not allowed for RP $rp"
-        );
+            'JARM response_mode '
+              . $self->_logExcerpt($jarm_mode)
+              . " requested but not allowed for RP $rp" );
         return PE_ERROR;
     }
 
@@ -93,7 +94,9 @@ sub processJarmRequest {
     $req->data->{jarm_response_mode} = $jarm_mode;
     $oidc_request->{response_mode}   = $base;
     $self->logger->debug(
-        "JARM response_mode $jarm_mode rewritten to $base for RP $rp");
+        'JARM response_mode rewritten to '
+          . $self->_logExcerpt($base)
+          . " for RP $rp" );
     return PE_OK;
 }
 
@@ -136,8 +139,8 @@ sub wrapResponseInJwt {
     if ( $jarm_setting eq 'required' ) {
         unless ( $response_mode =~ /\.jwt$/ or $response_mode eq 'jwt' ) {
             $self->logger->error(
-"JARM is required for RP $rp but response_mode is $response_mode"
-            );
+                "JARM is required for RP $rp but response_mode is "
+                  . $self->_logExcerpt($response_mode) );
             return PE_ERROR;
         }
     }
@@ -149,8 +152,9 @@ sub wrapResponseInJwt {
     # Check if JARM is allowed for this RP
     unless ( $jarm_setting eq 'allowed' or $jarm_setting eq 'required' ) {
         $self->logger->error(
-"JARM response_mode $response_mode requested but not allowed for RP $rp"
-        );
+            'JARM response_mode '
+              . $self->_logExcerpt($response_mode)
+              . " requested but not allowed for RP $rp" );
         return PE_ERROR;
     }
 
@@ -207,10 +211,18 @@ sub wrapResponseInJwt {
     }
 
     $self->logger->debug(
-"JARM response prepared, response_mode set to $oidc_request->{response_mode}"
-    );
+        'JARM response prepared, response_mode set to '
+          . $self->_logExcerpt( $oidc_request->{response_mode} ) );
 
     return PE_OK;
+}
+
+# Text of a request in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 1;

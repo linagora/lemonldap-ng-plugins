@@ -148,5 +148,42 @@ subtest 'an access token subject_token carries them too' => sub {
         'payment_initiation', 'Forwarded from the access token session' );
 };
 
+subtest 'non-ASCII details' => sub {
+    my $note = "\x{263a}\x{e9}";
+    my $res  = expectJSON(
+        codeGrant(
+            $op, "rpid",
+            codeAuthorize(
+                $op, $id,
+                {
+                    response_type         => "code",
+                    scope                 => "openid profile",
+                    client_id             => "rpid",
+                    state                 => "af0ifjsldkj",
+                    redirect_uri          => "http://test/",
+                    authorization_details => JSON->new->ascii->encode(
+                        [ { type => 'payment_initiation', note => $note } ]
+                    ),
+                }
+            ),
+            "http://test/"
+        )
+    );
+    foreach my $type (qw(refresh_token access_token)) {
+        my $payload = decode_jwt(
+            token => idJag(
+                subject_token      => $res->{$type},
+                subject_token_type =>
+                  "urn:ietf:params:oauth:token-type:$type"
+            )->{access_token},
+            key => \oidc_key_op_public_sig
+        );
+        ok(
+            ( $payload->{authorization_details}->[0]->{note} // '' ) eq $note,
+            "Forwarded from the $type"
+        );
+    }
+};
+
 clean_sessions();
 done_testing();

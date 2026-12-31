@@ -8,7 +8,8 @@
   "llng_compat": ">=2.23.2",
   "test_depends": [
     "oidc-par",
-    "oidc-rar"
+    "oidc-rar",
+    "oidc-jar"
   ],
   "customPlugins": "::Plugins::OIDCGrantManagement",
   "tags": [

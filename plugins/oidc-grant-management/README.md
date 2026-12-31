@@ -85,6 +85,10 @@ through PAR): the grant is materialized when the authorization code is
 issued. On the implicit and hybrid flows the request is refused with an
 error, so the client knows the grant did not change.
 
+When the client pushes its request (PAR) or sends a `request` object or a
+`request_uri`, `grant_management_action` and `grant_id` are read there only:
+the values of the URL are ignored.
+
 | Action    | Effect                                                                                                                                                                                                                                                                                  |
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `create`  | Mint a fresh grant. The new `grant_id` is returned in the token response. (Action is opt-in: an authorize call without `grant_management_action` does NOT create a grant — the FAPI draft has gone back and forth on whether `create` is implicit; this plugin requires it explicitly.) |
@@ -160,10 +164,6 @@ When at least one RP has Grant Management enabled, the plugin advertises:
   the implicit and hybrid flows, where the plugin cannot apply it before the
   tokens are issued. Use the code flow (PAR is supported) for grant
   management.
-- **Request objects are not read.** A `grant_management_action` or `grant_id`
-  carried only inside a signed JAR request object (`request=`, outside PAR) is
-  ignored: the core decodes the object after this plugin's hook. Push the
-  request with PAR, or send those parameters on the front channel.
 - **No native consent-screen integration.** When an `update` or `replace` action arrives with `BypassConsent=0`, the user sees the standard consent UI, not a delta-aware one. Operators wanting a delta UI need a custom template.
 - **Grant ownership tied to `client_id`, not the RP confKey.** As long as the OAuth `client_id` stays the same, renaming the RP in the manager (changing its confKey) preserves access. Changing a client's `client_id` is what loses access — that's by design (it's a different client).
 

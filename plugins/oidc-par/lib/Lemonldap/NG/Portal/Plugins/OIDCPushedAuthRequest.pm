@@ -8,7 +8,9 @@ package Lemonldap::NG::Portal::Plugins::OIDCPushedAuthRequest;
 
 use strict;
 use Mouse;
+use Digest::SHA qw(sha256_hex);
 use JSON;
+use Lemonldap::NG::Common::Session;
 use Lemonldap::NG::Portal::Main::Constants qw(
   PE_OK
   PE_ERROR
@@ -27,6 +29,9 @@ use constant hook => {
 };
 
 use constant sessionKind => 'OIDCI';
+
+# RFC 9126 section 2.2: prefix of the request_uri issued by the PAR endpoint
+use constant REQUEST_URI_PREFIX => 'urn:ietf:params:oauth:request_uri:';
 
 sub init {
     my ($self) = @_;
@@ -85,18 +90,39 @@ sub pushAuthRequest {
             'PAR is not enabled for this client' );
     }
 
-    # Step 2: Get and validate request parameters
+    # Step 2: Get and validate request parameters. All of them are kept, except
+    # the client authentication: once pushed, the authorization endpoint cannot
+    # get a forgotten one from the browser.
     my %params;
-    for my $param (
-        qw/response_type scope client_id state redirect_uri nonce
-        response_mode display prompt max_age ui_locales id_token_hint
-        login_hint acr_values request code_challenge code_challenge_method
-        authorization_details grant_management_action grant_id/
-      )
-    {
-        if ( defined( my $val = $req->param($param) ) ) {
-            $params{$param} = $val;
+    my $sent = $req->parameters;
+    my %seen;
+    for my $param ( grep { !$seen{$_}++ } $sent->keys ) {
+        next
+          if $param =~ /^_/
+          or $param =~ /^client_(?:secret|assertion|assertion_type)$/;
+
+        # A parameter without value is treated as omitted (RFC 6749 section 3.1)
+        my @values = grep { defined $_ and length $_ } $sent->get_all($param);
+        next unless @values;
+
+        # RFC 8707 section 2: only "resource" may be repeated
+        if ( $param eq 'resource' ) {
+            $params{$param} = \@values;
+            next;
         }
+        if ( @values > 1 ) {
+            $self->logger->error("PAR: duplicated parameter from $rp");
+            return $self->_parError( $req, 'invalid_request',
+                'Duplicated parameter' );
+        }
+        $params{$param} = $values[0];
+    }
+
+    # RFC 9126 section 2.1
+    if ( $params{request_uri} ) {
+        $self->logger->error("PAR: request_uri pushed by $rp");
+        return $self->_parError( $req, 'invalid_request',
+            'request_uri cannot be pushed' );
     }
 
     # Verify client_id matches authenticated client
@@ -104,8 +130,9 @@ sub pushAuthRequest {
       $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsClientID};
     if ( $params{client_id} && $params{client_id} ne $client_id ) {
         $self->logger->error(
-"PAR: client_id mismatch (param: $params{client_id}, auth: $client_id)"
-        );
+            'PAR: client_id mismatch (param: '
+              . $self->_logExcerpt( $params{client_id} )
+              . ", auth: $client_id)" );
         return $self->_parError( $req, 'invalid_request',
             'client_id does not match authenticated client' );
     }
@@ -133,7 +160,9 @@ sub pushAuthRequest {
       )
     {
         $self->logger->error(
-            "PAR: redirect_uri $params{redirect_uri} not allowed for $rp");
+            'PAR: redirect_uri '
+              . $self->_logExcerpt( $params{redirect_uri} )
+              . " not allowed for $rp" );
         return $self->_parError( $req, 'invalid_request',
             'redirect_uri is not allowed' );
     }
@@ -146,8 +175,9 @@ sub pushAuthRequest {
         "pushed_auth_request",
         ttl  => $ttl,
         info => {
-            _rp => $rp,
-            %params,
+            _rp       => $rp,
+            client_id => $client_id,
+            params    => \%params,
         }
     );
 
@@ -179,39 +209,38 @@ sub pushAuthRequest {
 sub resolvePushedRequest {
     my ( $self, $req, $oidc_request ) = @_;
 
-    my $request_uri = $oidc_request->{request_uri};
+    my $request_uri = $oidc_request->{request_uri} // '';
+    my $prefix      = REQUEST_URI_PREFIX;
+    my ($session_id) = $request_uri =~ /\A\Q$prefix\E(.*)\z/s;
 
-    # Check if PAR is required for this RP
-    if ( my $client_id = $oidc_request->{client_id} ) {
+    # When PAR is required for this RP, any other request_uri is refused, even
+    # a registered one: nothing was pushed.
+    if ( !defined $session_id and my $client_id = $oidc_request->{client_id} ) {
         if ( my $rp = $self->oidc->getRP($client_id) ) {
             my $parMode =
               $self->oidc->rpOptions->{$rp}->{oidcRPMetaDataOptionsPAR} // '';
-            if ( $parMode eq 'required' && !$request_uri ) {
+            if ( $parMode eq 'required' ) {
                 $self->logger->error(
-                    "PAR is required for $rp but no request_uri provided");
+                    "PAR is required for $rp but no pushed request provided");
                 return PE_ERROR;
             }
         }
     }
 
-    return PE_OK unless $request_uri;
+    # Not a PAR request_uri, let the normal flow handle it
+    return PE_OK unless defined $session_id;
 
-# RFC 9126 Section 2.2: PAR request_uri uses urn:ietf:params:oauth:request_uri scheme
-    unless ( $request_uri =~ /^urn:ietf:params:oauth:request_uri:(.+)$/ ) {
-
-        # Not a PAR request_uri, let the normal flow handle it
-        return PE_OK;
-    }
-
-    my $session_id = $1;
+    # Load the PAR session. $session_id is written in the logs: refuse anything
+    # but the identifiers of our sessions.
+    $session_id = '' unless $session_id =~ /\A[\w-]+\z/a;
     $self->logger->debug("PAR: Resolving request_uri for session $session_id");
-
-    # Load the PAR session
     my $parSession =
-      $self->oidc->getOpenIDConnectSession( $session_id,
-        "pushed_auth_request" );
+      length $session_id
+      ? $self->oidc->getOpenIDConnectSession( $session_id,
+        "pushed_auth_request" )
+      : undef;
 
-    unless ($parSession) {
+    unless ( $parSession and ref $parSession->data->{params} eq 'HASH' ) {
         $self->logger->error("PAR: Session $session_id not found or expired");
         return PE_ERROR;
     }
@@ -222,33 +251,21 @@ sub resolvePushedRequest {
         && $oidc_request->{client_id} ne $par_client_id )
     {
         $self->logger->error(
-"PAR: client_id mismatch (request: $oidc_request->{client_id}, PAR: $par_client_id)"
-        );
+            'PAR: client_id mismatch (request: '
+              . $self->_logExcerpt( $oidc_request->{client_id} )
+              . ", PAR: $par_client_id)" );
         return PE_ERROR;
     }
 
-    # RFC 9126 Section 3: only the pushed parameters are used; front-channel
-    # values are dropped before the session values are copied.
-    my @par_params = qw/response_type scope client_id state redirect_uri nonce
-      response_mode display prompt max_age ui_locales id_token_hint
-      login_hint acr_values request code_challenge code_challenge_method
-      authorization_details grant_management_action grant_id/;
-
-    # The core filled $oidc_request from the front channel first. Drop those
-    # values: once a request_uri is resolved, only the pushed parameters may
-    # be used (RFC 9126 section 3).
-    delete $oidc_request->{$_} for @par_params;
-
-    for my $param (@par_params) {
-        if ( defined $parSession->data->{$param} ) {
-            $self->logger->debug("PAR: Setting $param from PAR session");
-            $oidc_request->{$param} = $parSession->data->{$param};
-        }
-    }
-
-    # Remove request_uri from oidc_request to prevent OIDC issuer
-    # from trying to process it as a regular Request Object URI
-    delete $oidc_request->{request_uri};
+    # The core filled $oidc_request from the front channel first. Drop all of
+    # it, request_uri included: once a request_uri is resolved, only the pushed
+    # parameters may be used (RFC 9126 section 4). The keys starting with "_"
+    # are set by the plugins.
+    delete $oidc_request->{$_} for grep { !/^_/ } keys %$oidc_request;
+    my $pushed = $parSession->data->{params};
+    $oidc_request->{$_} = $pushed->{$_} for keys %$pushed;
+    $self->logger->debug(
+        "PAR: " . keys(%$pushed) . " parameters set from PAR session" );
 
     # Marks a resolved pushed request: plugins must not fall back to the
     # front-channel parameters any more.
@@ -257,7 +274,9 @@ sub resolvePushedRequest {
     # The session must survive a consent round-trip: the form posts the
     # request_uri again, and a PAR session consumed here would fail before
     # the code is issued. It is removed once the authorization is complete.
-    $oidc_request->{_parSessionId} = $session_id;
+    # Not kept in $oidc_request, where the core copies the claims of a request
+    # object.
+    $req->data->{_parSessionId} = $session_id;
 
     # oidc-jar may have run before us and skipped the PAR URN. Run its checks
     # now on the request we resolved, so JAR validation does not depend on
@@ -294,6 +313,14 @@ sub resolvePushedRequest {
         return $h unless $h == PE_OK;
     }
 
+    # Same for oidc-resource-indicators
+    if ( my $ri = $self->p->loadedModules
+        ->{'Lemonldap::NG::Portal::Plugins::OIDCResourceIndicators'} )
+    {
+        my $h = $ri->captureResourceParam( $req, $oidc_request );
+        return $h unless $h == PE_OK;
+    }
+
     # Same for oidc-grant-management: with no pushed action, this drops the
     # context built from the front-channel value.
     if ( my $gm = $self->p->loadedModules
@@ -303,6 +330,11 @@ sub resolvePushedRequest {
         return $h unless $h == PE_OK;
     }
 
+    # The user refuses the consent: this is an answer too, but the core has no
+    # hook for it.
+    return $self->consumePushedRequest($req)
+      if $self->_consentRefused($req);
+
     return PE_OK;
 }
 
@@ -310,19 +342,31 @@ sub resolvePushedRequest {
 # RFC 9126 section 2.2 makes request_uri single-use; doing it here keeps the
 # consent round-trip possible (the same user agent may repeat the request).
 sub consumePushedRequest {
-    my ( $self, $req, $oidc_request ) = @_;
+    my ( $self, $req ) = @_;
 
-    my $session_id = delete $oidc_request->{_parSessionId}
+    my $session_id = delete $req->data->{_parSessionId}
       or return PE_OK;
 
     my $session =
       $self->oidc->getOpenIDConnectSession( $session_id,
         "pushed_auth_request" );
 
-    # The session is still there when this request resolved it a moment ago:
-    # a missing session means another request already consumed it, so this
-    # one must not produce a second code.
-    unless ($session) {
+    # This request resolved the session a moment ago. If it is missing now,
+    # another request consumed it. Two simultaneous requests may both still
+    # see it: the record, created once, tells which one may answer.
+    my $ttl = ( $self->conf->{oidcServicePushedAuthExpiration} || 60 ) + 60;
+    unless (
+        $session
+        and $self->_createOnce(
+            sha256_hex("par-used:$session_id"),
+            {
+                _type  => 'par_used',
+                _utime => time + $ttl - ( $self->conf->{timeout} || 72000 ),
+            },
+            $ttl
+        )
+      )
+    {
         $self->logger->error(
             "PAR: pushed request $session_id already consumed");
         return PE_ERROR;
@@ -330,6 +374,65 @@ sub consumePushedRequest {
     $session->remove;
     $self->logger->debug("PAR: Session $session_id consumed");
     return PE_OK;
+}
+
+# True if the user pressed "Refuse" on the consent form. LLNG 2.23 replaces the
+# parameter by 1 or -1 once checked, later versions keep the result apart.
+sub _consentRefused {
+    my ( $self, $req ) = @_;
+    my $confirmed =
+        $self->p->can('userConfirmed')
+      ? $self->p->userConfirmed($req)
+      : $req->param('confirm');
+    return ( $confirmed // '' ) eq '-1';
+}
+
+# Create a session under a fixed id. True for a single caller, false if the
+# record exists.
+sub _createOnce {
+    my ( $self, $id, $info, $ttl ) = @_;
+    my %opts   = $self->oidc->_storeOpts;
+    my $module = $opts{storageModule};
+    my %args   = (
+        %opts,
+        hashStore => 0,
+        kind      => $self->oidc->sessionKind,
+    );
+
+    # Stores without an exclusive creation overwrite the record. This read also
+    # loads the storage module.
+    return 0
+      unless Lemonldap::NG::Common::Session->new( { %args, id => $id } )->error;
+
+    # The Redis store is one of them, but Redis can do it
+    if ( $module->can('_getRedis') ) {
+        my $created = eval {
+            $module->_getRedis( { %{ $opts{storageModuleOptions} || {} } } )
+              ->set(
+                $id,
+                to_json( {
+                        %$info,
+                        _session_id   => $id,
+                        _session_kind => $self->oidc->sessionKind,
+                    }
+                ),
+                'EX', int($ttl) + 1, 'NX'
+              );
+        };
+        $self->logger->error("Unable to write in Redis: $@") if $@;
+        return $created ? 1 : 0;
+    }
+
+    # File, SQL (primary key) and LDAP fail if the id exists. `setId` only
+    # creates, whereas `id` with `force` would update a record created meanwhile.
+    my $session = Lemonldap::NG::Common::Session->new( {
+            %args,
+            storageModuleOptions =>
+              { %{ $opts{storageModuleOptions} || {} }, setId => $id },
+            info => $info,
+        }
+    );
+    return $session->error ? 0 : 1;
 }
 
 # Helper: Return PAR error response
@@ -346,6 +449,14 @@ sub _parError {
     my $code = $error eq 'invalid_client' ? 401 : 400;
 
     return $self->p->sendJSONresponse( $req, $response, code => $code );
+}
+
+# Text of a request in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 1;

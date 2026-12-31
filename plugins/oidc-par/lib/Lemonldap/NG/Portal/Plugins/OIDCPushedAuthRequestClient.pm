@@ -147,9 +147,12 @@ sub usePAR {
     }
 
     unless ( $response->is_success ) {
-        $self->logger->error( "PAR request failed: " . $response->status_line );
+        $self->logger->error( "PAR request failed: "
+              . $self->_logExcerpt( $response->status_line ) );
         my $error_body = $response->decoded_content;
-        $self->logger->debug("PAR error response: $error_body") if $error_body;
+        $self->logger->debug(
+            "PAR error response: " . $self->_logExcerpt($error_body) )
+          if $error_body;
         if ( $use_par eq 'required' ) {
             return PE_ERROR;
         }
@@ -164,7 +167,8 @@ sub usePAR {
     my $par_response;
     eval { $par_response = decode_json( $response->decoded_content ); };
     if ($@) {
-        $self->logger->error("Failed to parse PAR response: $@");
+        $self->logger->error(
+            "Failed to parse PAR response: " . $self->_logExcerpt($@) );
         return PE_ERROR;
     }
 
@@ -174,7 +178,8 @@ sub usePAR {
         return PE_ERROR;
     }
 
-    $self->logger->debug("PAR successful, request_uri: $request_uri");
+    $self->logger->debug( "PAR successful, request_uri: "
+          . $self->_logExcerpt($request_uri) );
 
     # Replace all parameters with client_id and request_uri
     %$params = (
@@ -183,6 +188,14 @@ sub usePAR {
     );
 
     return PE_OK;
+}
+
+# Text of a remote server in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 1;

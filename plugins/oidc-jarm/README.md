@@ -40,6 +40,10 @@ For each remote OP, set:
 - **Response mode** (`oidcOPMetaDataOptionsResponseMode`): one of `query.jwt`,
   `fragment.jwt`, `form_post.jwt`, or `jwt`
 
+With one of these modes, the OP must answer with a signed `response`: a plain
+response, even an error, is refused (`JARM: OP ... sent an unsigned response`
+in the logs). Next to a signed response, the other parameters are ignored.
+
 ## OIDC Discovery
 
 The plugin automatically advertises JARM support in the OIDC discovery

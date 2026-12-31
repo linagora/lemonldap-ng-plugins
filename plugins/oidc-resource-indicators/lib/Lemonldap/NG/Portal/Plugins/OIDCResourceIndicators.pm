@@ -9,7 +9,7 @@ package Lemonldap::NG::Portal::Plugins::OIDCResourceIndicators;
 
 use strict;
 use Mouse;
-use JSON qw(decode_json);
+use JSON qw(decode_json encode_json);
 use Lemonldap::NG::Portal::Main::Constants qw(PE_OK PE_SENDRESPONSE);
 use Lemonldap::NG::Common::JWT qw(getAccessTokenSessionId);
 
@@ -127,19 +127,89 @@ sub init {
     return $self->SUPER::init;
 }
 
+# Parameters of the request, when the URL must not be read: once the client
+# pushed (RFC 9126 section 4) or signed (RFC 9101 section 6.3) its request, only
+# those values count. Returns undef for a plain request.
+sub _protectedParameters {
+    my ( $self, $req, $oidc_request ) = @_;
+    my $loaded = $self->p->loadedModules;
+    my $uri    = $oidc_request->{request_uri} // '';
+
+    # oidc-par and oidc-jar call this plugin back once the request is known,
+    # whatever the plugin order.
+    return { _pending => 1 }
+      if $uri =~ /\Aurn:ietf:params:oauth:request_uri:/
+      and $loaded->{'Lemonldap::NG::Portal::Plugins::OIDCPushedAuthRequest'};
+    if ( $uri or $oidc_request->{request} ) {
+        return $oidc_request if $oidc_request->{_requestObjectApplied};
+        return { _pending => 1 }
+          if $loaded->{'Lemonldap::NG::Portal::Plugins::OIDCJar'}
+          and !$oidc_request->{_jarRequestProcessed};
+        return $self->_readRequestObject($oidc_request);
+    }
+    return $oidc_request->{_parResolved} ? $oidc_request : undef;
+}
+
+# Without oidc-jar, the core only reads the request object after the
+# oidcGotRequest hook. Read it now, with the same checks. An unusable object
+# gives no parameter: the core refuses the request.
+sub _readRequestObject {
+    my ( $self, $oidc_request ) = @_;
+    my $rp = $self->oidc->getRP( $oidc_request->{client_id} // '' )
+      or return {};
+
+    # Keep the object that was read: the core must not fetch another one
+    if ( my $uri = $oidc_request->{request_uri} ) {
+        return {}
+          unless $self->oidc->isUriAllowedForRP( $uri, $rp,
+            'oidcRPMetaDataOptionsRequestUris', 1 );
+        my $jwt = $self->oidc->getRequestJWT( $uri, $rp ) or return {};
+        $oidc_request->{request} = $jwt;
+        delete $oidc_request->{request_uri};
+    }
+
+    my $claims =
+      eval { $self->oidc->decodeJWT( $oidc_request->{request}, undef, $rp ) };
+    return {} unless ref $claims eq 'HASH';
+    return { map { $_ => $claims->{$_} } grep { !/^_/ } keys %$claims };
+}
+
 # Hook: Capture the 'resource' parameter on /authorize (RFC 8707)
 sub captureResourceParam {
     my ( $self, $req, $oidc_request ) = @_;
 
     # RFC 8707: resource parameter can appear multiple times.
-    # Plack::Request::param returns all values in list context.
-    my @resources = $req->param('resource');
-
-    # Also check if it was set in the oidc_request hash
-    if ( $oidc_request->{resource} ) {
-        my $res = $oidc_request->{resource};
-        push @resources, ( ref($res) eq 'ARRAY' ? @$res : ($res) );
+    my @resources;
+    if ( my $params = $self->_protectedParameters( $req, $oidc_request ) ) {
+        my $res = $params->{resource};
+        @resources = grep { defined and !ref }
+          ( ref $res eq 'ARRAY' ? @$res : ($res) );
     }
+    else {
+
+        # Plack::Request::param returns all values in list context.
+        @resources = $req->param('resource');
+
+        # Also check if it was set in the oidc_request hash
+        if ( my $res = $oidc_request->{resource} ) {
+            push @resources, ( ref($res) eq 'ARRAY' ? @$res : ($res) );
+        }
+
+        # The core does not know this parameter: its consent form loses it
+        # when the request is not in the URL any more (after a login).
+        if (@resources) {
+            $self->p->setHiddenFormValue( $req, 'resource',
+                encode_json( \@resources ) );
+        }
+        elsif ( my $kept = $self->p->getHiddenFormValue( $req, 'resource' ) ) {
+            my $list = eval { decode_json($kept) };
+            @resources = grep { defined and !ref } @$list
+              if ref $list eq 'ARRAY';
+        }
+    }
+
+    # An earlier call may have stored the value of the URL
+    delete $req->data->{rs_audiences};
 
     if (@resources) {
 
@@ -150,7 +220,7 @@ sub captureResourceParam {
         $req->data->{rs_audiences} = \@resources;
         $self->logger->debug(
             "OIDCResourceIndicators: Captured resource param: "
-              . join( ', ', @resources ) );
+              . $self->_logExcerpt( join( ', ', @resources ) ) );
     }
 
     return PE_OK;
@@ -174,8 +244,10 @@ sub handleTokenRequest {
                   $codeSession->data->{rs_audiences};
                 $self->logger->debug(
                     "OIDCResourceIndicators: Restored RS audiences from code: "
-                      . join( ', ',
-                        @{ $codeSession->data->{rs_audiences} } ) );
+                      . $self->_logExcerpt(
+                        join( ', ', @{ $codeSession->data->{rs_audiences} } )
+                      )
+                );
             }
         }
     }
@@ -220,7 +292,8 @@ sub handleClientCredentials {
         @resources = grep { !$seen{$_}++ } @resources;
         $req->data->{rs_audiences} = \@resources;
         $self->logger->debug( "OIDCResourceIndicators: Captured resource param "
-              . "for client_credentials: " . join( ', ', @resources ) );
+              . "for client_credentials: "
+              . $self->_logExcerpt( join( ', ', @resources ) ) );
     }
     $req->data->{rs_grant_type} = 'clientcredentials';
 
@@ -249,7 +322,7 @@ sub _refuseOutsideGrant {
     my ( $self, $req, @outside ) = @_;
     $self->userLogger->error(
         "OIDCResourceIndicators: refresh requested resource(s) outside "
-          . "the grant: " . join( ', ', @outside ) );
+          . "the grant: " . $self->_logExcerpt( join( ', ', @outside ) ) );
     $req->response(
         $self->oidc->sendOIDCError(
             $req, 'invalid_target', 400,
@@ -282,7 +355,7 @@ sub handleRefreshRSScopes {
         $req->data->{rs_audiences} = \@resources;
         $self->logger->debug(
             "OIDCResourceIndicators: Captured resource param for refresh: "
-              . join( ', ', @resources ) );
+              . $self->_logExcerpt( join( ', ', @resources ) ) );
     }
 
     # Only continue if a resource was sent or the grant stores audiences
@@ -331,7 +404,8 @@ sub handleRefreshRSScopes {
             $req->data->{rs_resolved_audiences} = \@kept;
             $self->logger->debug(
                 "OIDCResourceIndicators: Restored RS audiences from refresh "
-                  . "session: " . join( ', ', @kept ) );
+                  . "session: "
+                  . $self->_logExcerpt( join( ', ', @kept ) ) );
         }
     }
 
@@ -346,7 +420,7 @@ sub storeRSInCode {
         $code_payload->{rs_audiences} = $audiences;
         $self->logger->debug(
             "OIDCResourceIndicators: Stored RS audiences in code session: "
-              . join( ', ', @$audiences ) );
+              . $self->_logExcerpt( join( ', ', @$audiences ) ) );
     }
 
     return PE_OK;
@@ -360,7 +434,7 @@ sub storeRSInRefreshToken {
         $refresh_info->{rs_audiences} = $audiences;
         $self->logger->debug(
             "OIDCResourceIndicators: Stored RS audiences in refresh token: "
-              . join( ', ', @$audiences ) );
+              . $self->_logExcerpt( join( ', ', @$audiences ) ) );
     }
 
     return PE_OK;
@@ -387,7 +461,7 @@ sub storeRSInAccessTokenSession {
     $self->oidc->$update( $at_id, { rs_audiences => $rs_aud } );
     $self->logger->debug(
         "OIDCResourceIndicators: Patched AT session $at_id with RS audiences: "
-          . join( ', ', @$rs_aud ) );
+          . $self->_logExcerpt( join( ', ', @$rs_aud ) ) );
     return PE_OK;
 }
 
@@ -410,7 +484,7 @@ sub addRSToIntrospection {
         }
         $self->logger->debug(
             "OIDCResourceIndicators: Added RS audiences to introspection: "
-              . join( ', ', @$rs_aud ) );
+              . $self->_logExcerpt( join( ', ', @$rs_aud ) ) );
     }
 
     return PE_OK;
@@ -428,9 +502,14 @@ sub evaluateRSScopes {
     # read client attributes ($_clientId, …) against the empty
     # $req->sessionInfo, wrongly deny them and strip the scope; the grant
     # would then fail with invalid_scope before $infos is ever seen. Defer
-    # to handleClientCredentials, which supplies $userinfo.
-    if ( !$userinfo
-        and ( $req->param('grant_type') // '' ) eq 'client_credentials' )
+    # to handleClientCredentials, which supplies $userinfo. This only
+    # applies to the token endpoint itself.
+    my $path = $self->oidc->can('path') && $self->oidc->path || 'oauth2';
+    my $tokenUri = $self->conf->{oidcServiceMetaDataTokenURI} || 'token';
+    if (   !$userinfo
+        and ( $req->param('grant_type') // '' ) eq 'client_credentials'
+        and !$req->data->{_oidc_request}
+        and $req->path_info =~ m{\A/+\Q$path\E/+\Q$tokenUri\E/*\z} )
     {
         return PE_OK;
     }
@@ -464,8 +543,9 @@ sub evaluateRSScopes {
         my $rs_rp = $self->_findRPByAudience($aud);
         unless ($rs_rp) {
             $self->logger->debug(
-                "OIDCResourceIndicators: No RS found for audience '$aud', "
-                  . "ignoring" );
+                "OIDCResourceIndicators: No RS found for audience '"
+                  . $self->_logExcerpt($aud)
+                  . "', ignoring" );
             next;
         }
 
@@ -578,7 +658,7 @@ sub addAudienceToToken {
 
     $self->logger->debug(
         "OIDCResourceIndicators: Added audiences to token: "
-          . join( ', ', @$audiences ) );
+          . $self->_logExcerpt( join( ', ', @$audiences ) ) );
 
     return PE_OK;
 }
@@ -684,6 +764,14 @@ sub _evaluateRule {
     }
 
     return $result ? 1 : 0;
+}
+
+# Text of a request in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 1;
