@@ -4,6 +4,7 @@ use strict;
 use Mouse::Role;
 use Crypt::JWT qw(encode_jwt decode_jwt);
 use JSON       qw(from_json to_json);
+use MIME::Base64 qw(decode_base64url);
 use URI;
 use Lemonldap::NG::Common::UserAgent;
 
@@ -29,28 +30,71 @@ has ua => (
         # Federation resolution is triggered by unauthenticated callers: do
         # not let them reach loopback, private or link-local addresses.
         if ( $self->conf->{oidcFederationAllowPrivateHosts} ) {
-            my $ua = Lemonldap::NG::Common::UserAgent->new( $self->{conf} );
+            my $ua = Lemonldap::NG::Common::UserAgent->new( $self->_lwpConf );
             $ua->env_proxy();
             $ua->timeout($timeout);
             $ua->max_size(MAX_RESPONSE_SIZE);
-            return $ua;
+            return $self->_refuseTransferCodings($ua);
         }
 
-        require LWPx::ParanoidAgent;
+        require Lemonldap::NG::Portal::Lib::OpenIDFederation::Agent;
         my %args = (
             timeout  => $timeout,
             max_size => MAX_RESPONSE_SIZE,
             agent    => "LemonLDAP-NG/$Lemonldap::NG::Portal::Main::VERSION ",
+            ssl_opts => $self->_sslOpts,
         );
-        $args{ssl_opts} = $self->conf->{lwpSslOpts}
-          if ref $self->conf->{lwpSslOpts} eq 'HASH';
-        my $ua = LWPx::ParanoidAgent->new(%args);
-
-        # Shared address space (RFC 6598), often used inside clusters
-        $ua->blocked_hosts( qr/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./ );
-        return $ua;
+        my $ua =
+          Lemonldap::NG::Portal::Lib::OpenIDFederation::Agent->new(%args);
+        return $self->_refuseTransferCodings($ua);
     }
 );
+
+# TLS options from lwpSslOpts. The environment (PERL_LWP_SSL_VERIFY_HOSTNAME,
+# HTTPS_CA_*) must not turn the verification off. LWP writes these defaults
+# into the hash it is given, which is the configuration itself for the agents
+# of the core: when they are set, a 0 may not be the administrator's.
+sub _sslOpts {
+    my ( $self, $default ) = @_;
+    my $conf = $self->{conf}->{lwpSslOpts} || $default;
+    my %opts = ref $conf eq 'HASH' ? %$conf : ();
+    $opts{verify_hostname} = 1
+      if !defined $opts{verify_hostname}
+      or grep { exists $ENV{$_} }
+      qw(PERL_LWP_SSL_VERIFY_HOSTNAME HTTPS_CA_FILE HTTPS_CA_DIR);
+    return \%opts;
+}
+
+# Configuration to give to Lemonldap::NG::Common::UserAgent, which writes in
+# lwpOpts and lwpSslOpts. These are shared with the agents of the core: give
+# copies. As there, ssl_opts in lwpOpts is used without lwpSslOpts.
+sub _lwpConf {
+    my ($self) = @_;
+    my $conf = $self->{conf} || {};
+    my %opts = %{ $conf->{lwpOpts} || {} };
+    foreach ( values %opts ) {
+        $_ = ref $_ eq 'HASH' ? {%$_} : ref $_ eq 'ARRAY' ? [@$_] : $_;
+    }
+    return { %$conf, lwpOpts => \%opts, lwpSslOpts => $self->_sslOpts( $opts{ssl_opts} ) };
+}
+
+# Net::HTTP decodes a gzip transfer coding itself, buffering the whole body
+# outside max_size. Refuse any transfer coding but chunked before the body is
+# read; LWP moves the header to Client-Transfer-Encoding. LWPx::ParanoidAgent
+# always advertises "TE: gzip", whatever send_te says: only this check counts.
+sub _refuseTransferCodings {
+    my ( $self, $ua ) = @_;
+    $ua->add_handler(
+        response_header => sub {
+            my ($resp) = @_;
+            my $te = lc( $resp->header('Client-Transfer-Encoding') // '' );
+            $te =~ s/\s+//g;
+            die "unsupported Transfer-Encoding: $te\n"
+              if length $te and $te !~ /\A(?:chunked,?)+\z/;
+        }
+    );
+    return $ua;
+}
 
 # Build and sign an Entity Statement JWT
 # @param payload HashRef of claims
@@ -114,6 +158,10 @@ sub buildFederationJwk {
 sub isSecureUrl {
     my ( $self, $url ) = @_;
     return 0 unless defined $url && !ref $url && length $url;
+
+    # A URL is printable ASCII without space (RFC 3986). URI would silently
+    # encode or drop anything else.
+    return 0 if $url =~ /[^\x21-\x7E]/;
     my $uri = eval { URI->new($url) };
     return 0 unless $uri;
     return 0 unless defined $uri->scheme && lc( $uri->scheme ) eq 'https';
@@ -122,6 +170,14 @@ sub isSecureUrl {
     return 0 if defined $uri->query;
     return 0 if defined $uri->fragment;
     return 1;
+}
+
+# Text of a remote server in a log line: short, and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
 }
 
 sub _fetchJwt {
@@ -135,22 +191,40 @@ sub _fetchJwt {
         $timeout = $remaining if $remaining < $timeout;
     }
 
-    $self->logger->debug("Fetching $what from $url");
+    my $from = $self->_logExcerpt($url);
+    $self->logger->debug("Fetching $what from $from");
     my $ua = $self->ua;
     $ua->timeout($timeout);
 
-    my $response = $ua->get($url);
+    my $response = $ua->get( $url, 'Accept-Encoding' => 'identity' );
     if ( $response->header('Client-Aborted') || $response->header('X-Died') ) {
         $self->logger->error(
-            "Failed to fetch $what from $url: response aborted");
+            "Failed to fetch $what from $from: response aborted");
         return;
     }
     unless ( $response->is_success ) {
         $self->logger->error(
-            "Failed to fetch $what from $url: " . $response->status_line );
+            "Failed to fetch $what from $from: "
+              . $self->_logExcerpt( $response->status_line ) );
         return;
     }
-    return $response->decoded_content;
+
+    # max_size only bounds the raw body: never decode it, a statement is a
+    # small ASCII document that needs no compression.
+    my $ce = $response->header('Content-Encoding') // '';
+    if ( length $ce and lc($ce) ne 'identity' ) {
+        $self->logger->error(
+            "Failed to fetch $what from $from: unexpected Content-Encoding "
+              . $self->_logExcerpt($ce) );
+        return;
+    }
+    my $body = $response->content // '';
+    if ( length($body) > MAX_RESPONSE_SIZE ) {
+        $self->logger->error(
+            "Failed to fetch $what from $from: response too large");
+        return;
+    }
+    return $body;
 }
 
 sub _fetchEntityConfigurationJwt {
@@ -338,7 +412,7 @@ sub _resolveTrustChain {
     {
         $self->logger->error(
             "Trust chain resolution failed: invalid Entity Configuration for "
-              . $entity_id );
+              . $self->_logExcerpt($entity_id) );
         return;
     }
 
@@ -351,7 +425,9 @@ sub _resolveTrustChain {
         && @$authority_hints )
     {
         $self->logger->error(
-            "Trust chain resolution failed: $entity_id has no authority_hints");
+            "Trust chain resolution failed: "
+              . $self->_logExcerpt($entity_id)
+              . " has no authority_hints" );
         return;
     }
 
@@ -365,7 +441,8 @@ sub _resolveTrustChain {
     }
 
     $self->logger->error(
-"Trust chain resolution failed: no path to a trust anchor from $entity_id"
+        "Trust chain resolution failed: no path to a trust anchor from "
+          . $self->_logExcerpt($entity_id)
     );
     return;
 }
@@ -377,6 +454,8 @@ sub _walkTrustChain {
 
     return if $depth <= 0;
     return unless $self->isSecureUrl($superior_id);
+    my $subject  = $self->_logExcerpt($subject_id);
+    my $superior = $self->_logExcerpt($superior_id);
     return unless $self->_consumeBudget( $budget, 2 );
 
     my $is_anchor =
@@ -398,7 +477,7 @@ sub _walkTrustChain {
     {
         $self->logger->error(
                 "Trust chain resolution failed: invalid Entity Configuration "
-              . "for superior $superior_id" );
+              . "for superior $superior" );
         return;
     }
 
@@ -422,7 +501,7 @@ sub _walkTrustChain {
     my $fetch_endpoint = $federation_entity->{federation_fetch_endpoint};
     unless ( $self->isSecureUrl($fetch_endpoint) ) {
         $self->logger->error(
-            "Superior $superior_id has no usable federation_fetch_endpoint");
+            "Superior $superior has no usable federation_fetch_endpoint");
         return;
     }
 
@@ -434,7 +513,7 @@ sub _walkTrustChain {
         $self->_statementValid( $sub_statement, $superior_id, $subject_id ) )
     {
         $self->logger->error(
-"Trust chain resolution failed: Subordinate Statement from $superior_id does not vouch for $subject_id"
+"Trust chain resolution failed: Subordinate Statement from $superior does not vouch for $subject"
         );
         return;
     }
@@ -452,7 +531,7 @@ sub _walkTrustChain {
             $subject_id ) )
     {
         $self->logger->error(
-"Trust chain resolution failed: $subject_id is not signed by the keys $superior_id vouched for"
+"Trust chain resolution failed: $subject is not signed by the keys $superior vouched for"
         );
         return;
     }
@@ -535,6 +614,7 @@ sub _applyPolicy {
     for my $claim ( keys %$policy ) {
         my $operators = $policy->{$claim};
         next unless ref($operators) eq 'HASH';
+        my $name = $self->_logExcerpt($claim);
 
         # Operators taking a list of values must actually hold one; refusing
         # the whole policy is safer than dereferencing a scalar.
@@ -542,12 +622,12 @@ sub _applyPolicy {
             next unless exists $operators->{$operator};
             unless ( ref $operators->{$operator} eq 'ARRAY' ) {
                 $self->logger->error(
-                    "Policy operator $operator for $claim must be an array");
+                    "Policy operator $operator for $name must be an array");
                 return;
             }
             if ( grep { ref $_ } @{ $operators->{$operator} } ) {
                 $self->logger->error(
-                    "Policy operator $operator for $claim must hold scalars");
+                    "Policy operator $operator for $name must hold scalars");
                 return;
             }
         }
@@ -567,7 +647,7 @@ sub _applyPolicy {
             my %allowed = map { $_ => 1 } @{ $operators->{one_of} };
             unless ( $allowed{ $metadata->{$claim} } ) {
                 $self->logger->warn(
-                    "Policy violation: $claim value not in one_of");
+                    "Policy violation: $name value not in one_of");
                 return;
             }
         }
@@ -585,7 +665,7 @@ sub _applyPolicy {
         if ( exists $operators->{superset_of} && exists $metadata->{$claim} ) {
             unless ( ref( $metadata->{$claim} ) eq 'ARRAY' ) {
                 $self->logger->warn(
-                    "Policy violation: $claim is not an array for superset_of"
+                    "Policy violation: $name is not an array for superset_of"
                 );
                 return;
             }
@@ -593,7 +673,8 @@ sub _applyPolicy {
             for my $required ( @{ $operators->{superset_of} } ) {
                 unless ( $has{$required} ) {
                     $self->logger->warn(
-"Policy violation: $claim does not contain required value $required"
+                        "Policy violation: $name does not contain required value "
+                          . $self->_logExcerpt($required)
                     );
                     return;
                 }
@@ -613,12 +694,23 @@ sub _applyPolicy {
         # 'essential' operator: claim must be present
         if ( $operators->{essential} && !exists $metadata->{$claim} ) {
             $self->logger->error(
-                "Policy violation: essential claim $claim is missing");
+                "Policy violation: essential claim $name is missing");
             return;
         }
     }
 
     return 1;
+}
+
+# Crypt::JWT inflates the payload of a JWS whose header has "zip", even with
+# ignore_signature, and without limit before 0.038. No statement needs it. The
+# JSON serialization, also known to Crypt::JWT, is refused: only the compact
+# one is defined for statements, and its header is the one checked here.
+sub _isPlainJws {
+    my ( $self, $jwt ) = @_;
+    my ($part) = $jwt =~ /\A([\w-]+)\.[\w-]*\.[\w-]*\z/a or return 0;
+    my $header = eval { JSON::decode_json( decode_base64url($part) ) };
+    return ( ref $header eq 'HASH' and !exists $header->{zip} ) ? 1 : 0;
 }
 
 # Decode and optionally verify an entity statement JWT
@@ -634,6 +726,11 @@ sub _decodeEntityStatement {
     $jwt_string =~ s/\s//g;
     return unless length $jwt_string;
 
+    unless ( $self->_isPlainJws($jwt_string) ) {
+        $self->logger->error('Entity Statement is compressed or malformed');
+        return;
+    }
+
     my $payload;
     if ($jwks) {
 
@@ -645,7 +742,8 @@ sub _decodeEntityStatement {
             );
         };
         if ($@) {
-            $self->logger->error("Failed to decode Entity Statement: $@");
+            $self->logger->error("Failed to decode Entity Statement: "
+                  . $self->_logExcerpt($@) );
             return;
         }
     }
@@ -655,7 +753,8 @@ sub _decodeEntityStatement {
         $payload =
           eval { decode_jwt( token => $jwt_string, ignore_signature => 1, ); };
         if ($@) {
-            $self->logger->error("Failed to decode Entity Statement: $@");
+            $self->logger->error("Failed to decode Entity Statement: "
+                  . $self->_logExcerpt($@) );
             return;
         }
 
@@ -663,7 +762,8 @@ sub _decodeEntityStatement {
             $payload = eval { from_json($payload) };
             if ($@) {
                 $self->logger->error(
-                    "Invalid Entity Statement payload JSON: $@");
+                    "Invalid Entity Statement payload JSON: "
+                  . $self->_logExcerpt($@) );
                 return;
             }
         }
@@ -693,7 +793,8 @@ sub _decodeEntityStatement {
         };
         if ($@) {
             $self->logger->error(
-                "Entity Statement self-signature verification failed: $@");
+                "Entity Statement self-signature verification failed: "
+                  . $self->_logExcerpt($@) );
             return;
         }
     }
@@ -702,7 +803,8 @@ sub _decodeEntityStatement {
     if ( $payload && !ref $payload ) {
         $payload = eval { from_json($payload) };
         if ($@) {
-            $self->logger->error("Invalid Entity Statement payload JSON: $@");
+            $self->logger->error("Invalid Entity Statement payload JSON: "
+                  . $self->_logExcerpt($@) );
             return;
         }
     }

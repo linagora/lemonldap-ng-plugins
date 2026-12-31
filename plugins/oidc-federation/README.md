@@ -45,11 +45,18 @@ In the Manager, under **OpenID Connect Service > Federation**:
 | `oidcFederationAllowPrivateHosts` | `0`             | Allow loopback/private/link-local hosts; uses the standard LWP agent (proxy support, per-read timeout). Lab use only |
 | `oidcFederationCacheTTL`       | `60`               | Trust chain cache TTL, negative results included (`0` disables) |
 
-> By default federation fetches use `LWPx::ParanoidAgent`: loopback, private
-> and link-local destinations are refused, but it has **no proxy support** and
-> only follows IPv4 `A`/`CNAME` records. Set `oidcFederationAllowPrivateHosts`
+> By default federation fetches use an agent based on `LWPx::ParanoidAgent`:
+> loopback, private, link-local, shared and other special addresses
+> (`192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4`, `168.63.129.16`) are refused
+> and the connection goes to the very address that was checked, but it has **no
+> proxy support** (`http_proxy` and `https_proxy` are ignored; with
+> `PERL_LWP_ENV_PROXY`, fetches through a proxy are refused) and only knows IPv4
+> (`A`/`CNAME` records, no IPv6 literal). Set `oidcFederationAllowPrivateHosts`
 > only in a lab: it restores the standard LWP agent (proxies included) but
 > removes the address filtering, and its timeout is per read.
+>
+> With both agents, certificates and host names are verified whatever the
+> environment of the portal says; only `lwpSslOpts` can relax this.
 
 For each OIDC RP _(dynamically filled)_:
 
@@ -110,12 +117,16 @@ sanitised entity ID plus a 128-bit prefix of its SHA-256, so two entity IDs
 that sanitise alike can no longer share an entry; an entry already owned by
 another entity is never overwritten.
 
-Entity identifiers, authority hints and fetch URLs must be `https` URLs
-without query or fragment, and the `sub` parameter is encoded with
+Entity identifiers, authority hints and fetch URLs must be `https` URLs in
+printable ASCII, without query or fragment, and the `sub` parameter is encoded with
 `URI->query_form`. A resolution is limited to 20 fetches, 5 authority hints
 per level and a wall-clock deadline (`oidcFederationResolutionTimeout`, 15 s
-by default); each response is capped at 512 KiB and each fetch times out
-after `oidcFederationFetchTimeout` (5 s by default). Destinations are
+by default); each response is capped at 512 KiB and must not be
+compressed, neither by HTTP nor by a `zip` header in the statement, which must
+use the compact serialization. Each fetch times out
+after `oidcFederationFetchTimeout` (5 s by default); the total time of a fetch,
+and so of a resolution, may exceed its limit by about 2 seconds, plus the time
+to connect. Destinations are
 filtered by `LWPx::ParanoidAgent` unless `oidcFederationAllowPrivateHosts` is
 set.
 

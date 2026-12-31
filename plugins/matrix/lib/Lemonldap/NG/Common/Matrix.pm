@@ -1,6 +1,7 @@
 package Lemonldap::NG::Common::Matrix;
 
 use strict;
+use HTTP::Response;
 use JSON;
 use Lemonldap::NG::Common::FormEncode;
 use Lemonldap::NG::Common::UserAgent;
@@ -16,15 +17,18 @@ my $isIpLiteral = qr/^(\[$RE{net}{IPv6}\]|$RE{net}{IPv4})(?::(\d+))?$/;
 # Check hostname:port or hostname. Captures hostname and port
 my $isHostname = qr/^($hostname)(?::(\d+))?$/;
 
+# A .well-known or userinfo answer is a few hundred bytes
+use constant MAX_RESPONSE_SIZE => 65536;
+
 has ua => (
     is      => 'rw',
     lazy    => 1,
     builder => sub {
 
         # TODO : LWP options to use a proxy for example
-        my $ua = Lemonldap::NG::Common::UserAgent->new( $_[0]->{conf} );
+        my $ua = Lemonldap::NG::Common::UserAgent->new( $_[0]->_lwpConf );
         $ua->env_proxy();
-        return $ua;
+        return $_[0]->_guardUa($ua);
     }
 );
 
@@ -35,6 +39,94 @@ has dnsResolver => (
         return Net::DNS::Resolver->new;
     }
 );
+
+# TLS options from lwpSslOpts. The environment (PERL_LWP_SSL_VERIFY_HOSTNAME,
+# HTTPS_CA_*) must not turn the verification off. LWP writes these defaults
+# into the hash it is given, which is the configuration itself for the agents
+# of the core: when they are set, a 0 may not be the administrator's.
+sub _sslOpts {
+    my ( $self, $default ) = @_;
+    my $conf = $self->{conf}->{lwpSslOpts} || $default;
+    my %opts = ref $conf eq 'HASH' ? %$conf : ();
+    $opts{verify_hostname} = 1
+      if !defined $opts{verify_hostname}
+      or grep { exists $ENV{$_} }
+      qw(PERL_LWP_SSL_VERIFY_HOSTNAME HTTPS_CA_FILE HTTPS_CA_DIR);
+    return \%opts;
+}
+
+# Configuration to give to Lemonldap::NG::Common::UserAgent, which writes in
+# lwpOpts and lwpSslOpts. These are shared with the agents of the core: give
+# copies. As there, ssl_opts in lwpOpts is used without lwpSslOpts.
+sub _lwpConf {
+    my ($self) = @_;
+    my $conf = $self->{conf} || {};
+    my %opts = %{ $conf->{lwpOpts} || {} };
+    foreach ( values %opts ) {
+        $_ = ref $_ eq 'HASH' ? {%$_} : ref $_ eq 'ARRAY' ? [@$_] : $_;
+    }
+    return { %$conf, lwpOpts => \%opts, lwpSslOpts => $self->_sslOpts( $opts{ssl_opts} ) };
+}
+
+# Bound what a Matrix server can make the given agent read. To be applied again
+# on a clone: LWP::UserAgent::clone drops the handlers.
+#
+# Net::HTTP decodes a gzip transfer coding itself, buffering the whole body
+# outside max_size. Refuse any transfer coding but chunked before the body is
+# read; LWP moves the header to Client-Transfer-Encoding. LWPx::ParanoidAgent
+# always advertises "TE: gzip", whatever send_te says: only this check counts.
+sub _guardUa {
+    my ( $self, $ua ) = @_;
+    $ua->max_size(MAX_RESPONSE_SIZE);
+    $ua->add_handler(
+        response_header => sub {
+            my ($resp) = @_;
+            my $te = lc( $resp->header('Client-Transfer-Encoding') // '' );
+            $te =~ s/\s+//g;
+            die "unsupported Transfer-Encoding: $te\n"
+              if length $te and $te !~ /\A(?:chunked,?)+\z/;
+        }
+    );
+    return $ua;
+}
+
+# GET a small JSON document. A truncated, oversized or compressed answer is
+# replaced by an error response, so that callers handle it as any other HTTP
+# failure. The content of a successful response is to be read as is, never
+# through decoded_content, which would decompress it in memory.
+sub _getDocument {
+    my ( $self, $ua, $url ) = @_;
+    my $resp = $ua->get( $url, 'Accept-Encoding' => 'identity' );
+    return $resp unless $resp->is_success;
+
+    my $ce = $resp->header('Content-Encoding') // '';
+    my $why;
+    if ( my $aborted = $resp->header('Client-Aborted') ) {
+        $why = 'response aborted: ' . ( $resp->header('X-Died') // $aborted );
+    }
+    elsif ( length $ce and lc($ce) ne 'identity' ) {
+        $why = "unexpected Content-Encoding: $ce";
+    }
+    elsif ( length( $resp->content ) > MAX_RESPONSE_SIZE ) {
+        $why = 'response too large';
+    }
+    return $resp unless $why;
+
+    # The query string may hold a token
+    $url =~ s/\?.*//s;
+    $why = $self->_logExcerpt($why);
+    $self->logger->warn(
+        'Ignoring answer from ' . $self->_logExcerpt($url) . ": $why" );
+    return HTTP::Response->new( 502, $why );
+}
+
+# What a remote server sent, short and on a single line
+sub _logExcerpt {
+    my ( $self, $text ) = @_;
+    $text = substr( $text // '', 0, 200 );
+    $text =~ s/[^\x20-\x7E]/?/g;
+    return $text;
+}
 
 # Parse a Matrix server name. Return (host, port, is_ip_literal) or an empty
 # list. Ports are checked here so that every caller rejects malformed names.
@@ -49,12 +141,13 @@ sub _parseServerName {
         ( $host, $port, $isIp ) = ( $1, $2, 0 );
     }
     else {
-        $self->logger->error("Bad hostname $name");
+        $self->logger->error( "Bad hostname " . $self->_logExcerpt($name) );
         return;
     }
 
     if ( defined $port and ( $port < 1 or $port > 65535 ) ) {
-        $self->logger->error("Bad port in Matrix server name $name");
+        $self->logger->error(
+            "Bad port in Matrix server name " . $self->_logExcerpt($name) );
         return;
     }
     return ( $host, $port, $isIp );
@@ -84,10 +177,13 @@ sub serverResolve {
     return "https://$host:$port/" if defined $port;
 
     # If the hostname is not an IP literal, a regular HTTPS request is made
-    # to https://<hostname>/.well-known/matrix/server
-    my $resp = $ua->get("https://$host/.well-known/matrix/server");
+    # to https://<hostname>/.well-known/matrix/server. An invalid response,
+    # including one that _getDocument refuses to read, counts as no
+    # .well-known: the specification then goes on with SRV records.
+    my $resp =
+      $self->_getDocument( $ua, "https://$host/.well-known/matrix/server" );
     if ( $resp->is_success ) {
-        my $content = eval { JSON::from_json( $resp->decoded_content ) };
+        my $content = eval { JSON::from_json( $resp->content ) };
         unless ($@) {
             if ( ref($content) and ref($content) eq 'HASH' ) {
                 my $delegated = $content->{'m.server'};
@@ -166,7 +262,8 @@ sub _dnsResolve {
         return "https://$name:8448/";
     }
     else {
-        $self->logger->error("Unable to resolve Matrix name $name");
+        $self->logger->error(
+            "Unable to resolve Matrix name " . $self->_logExcerpt($name) );
         return;
     }
 }
@@ -209,13 +306,15 @@ sub validateMatrixToken {
     my ( $self, $matrixBaseUrl, $accessToken, $ua ) = @_;
     $ua ||= $self->ua;
     $matrixBaseUrl =~ s#/+$##;
-    my $resp =
-      $ua->get( "$matrixBaseUrl/_matrix/federation/v1/openid/userinfo?"
+    my $server = $self->_logExcerpt($matrixBaseUrl);
+    my $resp   = $self->_getDocument( $ua,
+        "$matrixBaseUrl/_matrix/federation/v1/openid/userinfo?"
           . build_urlencoded( access_token => $accessToken ) );
     if ( $resp->is_success ) {
-        my $content = eval { JSON::from_json( $resp->decoded_content ) };
+        my $content = eval { JSON::from_json( $resp->content ) };
         if ($@) {
-            $self->logger->error("Bad response from $matrixBaseUrl: $@");
+            $self->logger->error(
+                "Bad response from $server: " . $self->_logExcerpt($@) );
             return;
         }
         if ( ref $content eq 'HASH' and my $sub = $content->{sub} ) {
@@ -225,21 +324,23 @@ sub validateMatrixToken {
                 /^\@([\x21-\x39\x3B-\x3F\x41-\x7E]+):([A-Za-z0-9.\-:\[\]]+)\z/ )
             {
                 $self->logger->error(
-                    "Bad 'sub' received from $matrixBaseUrl: $sub");
+                    "Bad 'sub' received from $server: "
+                      . $self->_logExcerpt($sub) );
                 return;
             }
             return wantarray ? ( $sub, $1, $2 ) : $sub;
         }
         else {
             $self->logger->error(
-                "Bad response from $matrixBaseUrl: " . $resp->decoded_content );
+                "Bad response from $server: "
+                  . $self->_logExcerpt( $resp->content ) );
             return;
         }
     }
     else {
         $self->userLogger->error(
-            "Matrix token refused by $matrixBaseUrl: "
-              . $resp->status_line );
+            "Matrix token refused by $server: "
+              . $self->_logExcerpt( $resp->status_line ) );
         return;
     }
 }
@@ -298,6 +399,9 @@ An optional third argument is the L<LWP::UserAgent> to use instead of C<ua>.
 The "federation token" isn't the Matrix C<access_token> but a token that user
 can get by calling C</_matrix/client/v3/user/$USER_ID/openid/request_token>
 on its Matrix server.
+
+Both methods refuse to read an answer that is compressed or larger than 64 KiB.
+A given agent should also have a C<max_size>, as C<ua> has.
 
 =head1 SEE ALSO
 
