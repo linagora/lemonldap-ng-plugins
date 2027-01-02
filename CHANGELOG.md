@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.8.1 - 2027-01-02
+
+Update Open-Bastion plugins to 0.8.1-beta1
+
 ## v0.8.0 - 2026-12-31
 
 Touched plugins bumped to **0.8.0** in lockstep (`reports` to 1.0.4). Security
